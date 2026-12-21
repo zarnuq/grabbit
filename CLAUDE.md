@@ -1,0 +1,158 @@
+# CLAUDE.md
+
+grabbit is a declarative user-level package manager written in Rust: `packages.yaml` holds the
+wanted state, `grabbit.lock` pins versions, and `grabbit sync` makes the disk match. See
+`README.md` for the user-facing description. `AGENTS.md` is a link to this file. This
+directory is **not a git repo**: back up a file before a risky edit.
+
+## Build and check
+
+```sh
+cargo build --release && cargo clippy --release && cargo test --release
+(cd raw && cargo build --release && cargo clippy --release)
+install -m755 target/release/grabbit ~/.local/bin/grabbit   # clippy and test don't rebuild target/release
+```
+
+- Verify through the real entry point (`grabbit sync`, `grabbit env <name> ...`), not only
+  through unit tests.
+- Test an environment against throwaway XDG dirs: put a wrapper script in the scratchpad that
+  sets `XDG_CONFIG_HOME`, `XDG_DATA_HOME` and `XDG_BIN_HOME`. Never run `grabbit sync` with a
+  test `packages.yaml` against the real store: prune deletes every store dir the test file
+  doesn't list.
+- Throwaway environments contain files owned by subordinate ids. Delete them with
+  `unshare --user --map-root-user --map-users=auto --map-groups=auto rm -rf <dir>`.
+
+## Invariants
+
+- **No accidental Kali rebuild.** The rendered environment config (`render()`, saved as
+  `live.conf` and per generation as `cyber.conf`) decides whether `sync` rebuilds. An unchanged
+  `kali:` section must render byte-identically, comment lines aside: `conf_body` ignores
+  them. New settings render only when they're set, the way `backend=` appears only for
+  non-apt environments. A rebuild of the real Kali environment takes many minutes and about
+  7 GB.
+- **Metadata by rename.** Generations share inodes, except `etc`, `var`, `root` and
+  `cyber.*`. Write generation metadata by rename (`put`), never in place.
+- **Failed builds leave nothing.** A failed build must leave `current` and `bin` unchanged.
+  `SwitchGuard` removes `N.tmp` and `bin.new`.
+- **Unquoted shell input.** Package names reach `apt-get install`, `pacman -S` and apk's world file unquoted.
+  `validate()` restricts them per backend; keep it that way.
+- **Raw-mode helper** (`raw/`, setuid root):
+  - Nothing from the generation is executed, loaded or parsed while it is privileged.
+  - The environment is chosen by a plain name (`--box`, rule `is_box_name`, matched by
+    grabbit's environment-name check in `main.rs`), never by path.
+  - Every change to the helper gets an adversarial review (zq-critic) before the user
+    installs it.
+  - Only the user runs `doas`.
+- **Runner sync.** `runner/grabbit-run` is embedded (`include_str!`) and written to
+  `<store>/.grabbit-run` on the next environment command. Edit it here, never the
+  installed copy. It talks to grabbit through `GRABBIT_*` env vars; change both sides
+  together.
+- **Old names inside generations.** Paths inside generations keep the old kbinbox names
+  (`/root/.kbinbox`, `/usr/lib/kbinbox/{terminfo,nvidia}`, `99kbinboxctl`) so existing
+  generations keep working. Don't rename them without a planned rebuild.
+
+## Where things are
+
+- `src/main.rs`
+  - `load_manifest`: the YAML sections. `github`, `npm`, `pypi`, `cargo` and `feed` are
+    sources; any other section is an environment.
+  - The package sources, `sync_one`, `update`, `check`, and `prune`, which skips environment
+    store dirs, `bin` and dot-entries.
+  - `refresh_profile` builds the profile and removes legacy links from `$XDG_BIN_HOME`.
+  - `dest` (github/feed): `link_dest` points the path at the install's single top-level dir
+    (else the install dir), never over something grabbit didn't link; the lock records it so
+    `sync_one` and the removal loop in `sync` unlink a moved or dropped dest. With `dest` and
+    no `bin`, nothing goes on PATH.
+  - pypi `libs:` entries: one venv for a library list. `resolve_libs` has pip resolve the whole
+    list in a throwaway venv (`--dry-run --report`); the lock keeps every pin, and the version is
+    `<list hash>-<pins hash>`, so an edited list re-resolves on plain `sync`. Install is
+    `pip install --no-deps <pins>`. `python`/`python3` link to sh shims (a symlinked venv python
+    doesn't find its venv). Every pypi venv uses `/usr/bin/python3` (`PYTHON`), never PATH's.
+- `src/search.rs`: `grabbit search` and `add`. Every source returns `Hit`s; remotes (npm,
+  crates.io, PyPI exact name, the AUR per pacman env) run in scoped threads with a curl
+  timeout and an hour's cache; environments use `Ctx::search_pkgs` (`apt-cache search` +
+  `policy`, or `pacman -Ss`) on the current generation. `add_to_yaml` inserts text into
+  packages.yaml without reserialising it, so comments survive; `add` re-loads the result
+  before renaming it over the file, then runs `sync`. `Hit.pop` (0..1, log scale) ranks within
+  a name-match tier; environment hits get `distro_pop` (pkgstats top 10,000 for pacman, absent = 0.3%;
+  popcon `by_inst.gz` for apt, minus its Total row; cached a day as `popularity-BACKEND.json`)
+  through `share(pct)`; `rank_pop` defaults the rest (Alpine, unknown) to 0.8. Popcon is Debian's,
+  so Kali-only tools score near zero. `sync` warns when two plain packages link one command. The picker is
+  `src/tui.rs` (ratatui, crossterm only): 200 ms debounce, each search on a scoped thread,
+  stale results dropped by sequence number; it calls `process::exit` inside the scope so
+  quitting never waits on a running curl, and Enter runs `grabbit add` as a child. `add lib:NAME` (`add_lib` in main.rs, `add_lib_to_yaml`) appends to
+  the first `libs:` under `pypi:`, flow `[...]` or block `- x`; names compare by `py_norm`
+  (PEP 503), and `pkgs_listed` marks libs as both `pypi:N` and `lib:N`.
+- AppImages: the `appimage:` section (src `appimage:owner/repo`, resolved like github) picks the release's `.AppImage` (`pick_appimage`: no
+  foreign arch token, own arch preferred); any downloaded `.appimage` is unpacked by
+  `extract` with its own `--appimage-extract` into `squashfs-root/`, run through the
+  `appimage-run` sh launcher (sets APPDIR). `export_appimage_desktop` writes
+  `applications/grabbit-app-<name>.desktop` (Exec = profile bin, Icon = bundled file);
+  `prune` removes entries whose package is gone. Search reads AppImageHub's `feed.json`
+  (cached a day, GitHub-linked apps only, HTML stripped); `add appimage:OWNER/REPO` writes
+  an `appimage:` entry via `add_keyed_to_yaml`, named by `appimage_key` (AppImageHub's app name, else the repo's).
+- Flathub: the `flathub:` section (src `flathub:APP.ID`, checked by `flathub_id_ok`) shells out to the
+  host `flatpak --user`. `resolve` parses `LC_ALL=C flatpak remote-info` (version = app
+  version + 10 hex of the commit, `hash` = full commit, `url` = the app id, so a changed id
+  re-resolves in `sync_one`); `install` runs on every sync for flathub (re-pins hand updates):
+  installs if missing, then `update --commit=` when the installed commit differs, and writes
+  `flatpak-id` plus the `flatpak-run` launcher (`bins` links it like `appimage-run`). `export_flatpak_desktop` copies
+  `$XDG_DATA_HOME/flatpak/exports/share/applications/ID.desktop` with the largest hicolor
+  icon. `prune` calls `forget_flatpak` on every store dir it deletes: it uninstalls (`--unused`
+  too) that dir's id unless an entry lists it, and a failed uninstall keeps the dir for a retry. Search posts to `flathub.org/api/v2/search`; `Hit::bare` is the id's last part,
+  grouping is case-insensitive, and `Hit::key` (lowercase spec) checks the listed set.
+  Tested only against a stub `flatpak` (no flatpak on the host yet).
+- Modules: `env_pkg::MODULES` (kali, debian, ubuntu, arch, alpine), applied in `load_manifest`
+  by section name or `module:` (`none` disables): its YAML `settings` fill keys the section
+  lacks, its `packages` are added unless listed.
+- Locale and fonts: `host_locales()` (`LOCALE_VARS` minus C/POSIX) goes into `render` (but
+  `conf_body` drops `locales=()`, so it never triggers a rebuild: cron/ssh syncs differ) and the build env `LOCALES`; FIXUPS runs `localedef --no-archive` into
+  `/usr/lib/locale/<lang>.<normcodeset>` (apt adds `locales` for the definitions) and makes
+  the `/usr/local/share/fonts/host` mount point. The runner keeps your LANG/LC_* only when
+  every one has its dir (or `$R/etc/alpine-release`), else `LC_ALL=C.UTF-8` (also for C/POSIX), and ro-binds
+  `/usr/share/fonts` there outside builds and raw mode.
+- `src/env_pkg.rs`
+  - `Ctx` holds one environment. `render` writes its config.
+  - `build_bins` (with `linked_cmds`) decides the exported commands.
+  - `flip` switches generations, and `export_desktop` writes the menu entries.
+  - `switch_locked` builds; its shell scripts are `APPLY` (apt), `PACMAN_APPLY` (after the
+    `AUR` functions), or `APK_BOOT` (sh: writes repositories, installs bash) then `APK_APPLY`,
+    then `FIXUPS`, then `APT_TAIL` for apt.
+  - apk: the listed specs plus base.list, bash, setpriv and tzdata are written to
+    `/etc/apk/world` and `apk upgrade --available` commits it (installs and removes).
+    `/etc/apk/cache` links to `/var/cache/apk`, which holds both the shared package cache and
+    the indexes (`cache_dir` == `lists_dir` == `cache/apk`). `apk_db` parses
+    `/lib/apk/db/installed` for versions and file lists; `apk_split` splits `name-ver-rN`;
+    `search_cmd_provides` answers `env NAME search` from `cmd:` provides. `is_pacman()` is
+    `backend == "pacman"`, not `!apt()`.
+  - `bootstrap` (search-only): `make_gen0` (shared with `init`), then `INDEX_APT` /
+    `INDEX_PACMAN` (a /tmp copy of pacman.conf without the sandbox options) / `INDEX_APK`
+    (also installs bash and setpriv: the runner needs both to run as you) as namespace root
+    on generation 0, writing into the shared lists dir; `current` -> gens/0 if unset.
+    `validate` = `validate_env` (bootstrap uses only this) + the packages checks.
+  - AUR: `aur/` packages go to `/root/.kbinbox/aur`, not `packages`; `aur_all` (in `AUR`) runs
+    after `pacman -Suu`. Builds run as the generation's `aurbuild` user (a subuid on the host)
+    in the build's tmpfs /tmp; deps from `.SRCINFO`, AUR-only ones through the RPC (`info`, then
+    `search by=provides`). Everything installs `--asdeps`; the explicit marking and the
+    `-Qdttq` orphan sweep then drop base-devel and makedepends. `pkg_name` maps a listed spec
+    (`aur/x`, `repo/x`, apt `x=ver`) to the installed name.
+  - Also `gc_locked`, `plan`, `search` (apt Contents index, or `pacman -F`) and the Docker
+    Hub pull.
+- `src/ui.rs`: status output on stderr, coloured when it is a terminal (`NO_COLOR` turns it
+  off). `sync` and `update` print one list per source (`✓` same, `+` new, `↑` old → new,
+  `-` removed, `✗` failed), then each environment. A group with no changes is one
+  `✓ up to date` line; a new generation lists its changed packages.yaml packages one by one,
+  other packages as counts, then a grid of its packages and versions.
+- `runner/grabbit-run`: bash plus bwrap, in three modes: build (namespace root), normal, and
+  raw (hands off to `grabbit-raw`).
+- `raw/src/main.rs`: the setuid helper. It uses openat2 with no symlinks, the new mount API,
+  and drops to the caller with network capabilities only.
+
+## Live state on this machine
+
+- Config: `~/.config/grabbit/packages.yaml`
+- Store: `~/.local/share/grabbit`. Kali is in `kali/`.
+- Profile: `~/.local/share/grabbit/bin` holds every command, built by `refresh_profile` in
+  `main.rs`. It is the one PATH entry, set in the dotfiles' `.zshenv`, `.zprofile` and reach's
+  `config.zon` `.env`.
+- The helper is installed at `/usr/local/libexec/grabbit-raw`.

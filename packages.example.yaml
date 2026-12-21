@@ -1,0 +1,56 @@
+# Copy to ~/.config/grabbit/packages.yaml
+#
+# Sections say where things come from. In github/npm/pypi/cargo:
+#   name: id                      `name:` alone when the id is the name
+#   name: { src: id, ... }        with overrides
+# Quote versions and anything that looks like a number or yes/no.
+
+github:
+  ripgrep: BurntSushi/ripgrep
+  fd: { src: sharkdp/fd, asset: x86_64-unknown-linux-musl.tar.gz }   # pick the asset by suffix
+  tool: { src: owner/tool, build: "make && cp tool $OUT/" }            # build the source tarball
+
+npm:
+  prettier:
+  gemini: "@google/gemini-cli"
+
+pypi:
+  ruff:
+  qmlls:                           # link one file of a wheel
+    src: pyside6-essentials
+    bin: { qmlls: lib/python3.14/site-packages/PySide6/qmlls }
+
+cargo:
+  tokei:
+
+# feed: an https:// URL; version/url/hash are JSON pointers into it (/a/b),
+# url may be a template using {version}. Without version the body is the version.
+feed:
+  claude:
+    src: https://downloads.claude.ai/claude-code-releases/latest
+    url: https://downloads.claude.ai/claude-code-releases/{version}/linux-x64/claude
+
+# Any other section is an environment: a distro's packages built together, by apt,
+# into one root filesystem with numbered generations (rollback-able); commands run
+# through the kbinbox runner (bubblewrap).
+# Manage with: grabbit env kali init|switch|rollback|list|diff|gc|plan|search
+# kali:
+#   image: kalilinux/kali-last-release       # Docker Hub name[:tag]; generation 0
+#   sources:
+#     - deb http://http.kali.org/kali kali-last-snapshot main contrib non-free non-free-firmware
+#   raw: [tcpdump, responder]                # commands run with network capabilities
+#   testcmd: ["python3 -c 'import impacket'"]  # also: minimal, recommends, exclude, keep,
+#                                            # auto_gc, elevate, binds, hooks, home
+#   packages:
+#     whois:
+#     nmap: { testcmd: nmap --version }      # must pass before a generation goes live
+#     certipy-ad: { bin: { certipy: certipy-ad } }   # extra commands to link
+#
+# arch:                                      # the same, with pacman
+#   backend: pacman
+#   image: archlinux:base
+#   sources:                                 # mirror URLs; a dated archive freezes versions
+#     - https://archive.archlinux.org/repos/2026/12/15/$repo/os/$arch
+#   packages:                                # (empty sources: the image's mirrorlist)
+#     ripgrep: { bin: { ripgrep: rg } }
+#     jq: { testcmd: jq --version }

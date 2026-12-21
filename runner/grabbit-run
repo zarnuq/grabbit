@@ -1,0 +1,251 @@
+#!/bin/bash
+# grabbit-run <cmd> [args...]: run a command inside the current generation of a grabbit
+# environment. grabbit installs this file (it is embedded in grabbit); edits here are overwritten.
+#   GRABBIT_ROOT=1     namespace root, rootfs writable (apt, pacman, apk). No real privileges.
+#   GRABBIT_RAW=1      via the root helper (setuid, or through doas/sudo) /usr/local/libexec/grabbit-raw: runs as you
+#                   with only NET_RAW/NET_ADMIN/NET_BIND_SERVICE (raw sockets, monitor mode,
+#                   low ports). `grabbit-run sudo|doas <cmd>` does the same.
+#   GRABBIT_GEN=<dir>  use this rootfs instead of $GRABBIT_HOME/current.
+# raw=() and binds=() come from $GRABBIT_HOME/live.conf, which grabbit writes (GRABBIT_CONFIG).
+# Commands in raw=() get GRABBIT_RAW=1 automatically; GRABBIT_RAW=0 opts out.
+# Called through a symlink named <cmd>, runs <cmd>. exports=("name=cmd") symlinks run cmd.
+# `doas <cmd>` (or sudo without secure_path) finds the symlink through your PATH and starts
+# this as root: that is handed straight to the raw-mode helper (you + network caps only).
+# Which tool raw mode uses: the `grabbit-run doas|sudo` prefix, else elevate= in cyber.conf,
+# else doas if installed, else sudo.
+set -e
+GRABBIT_HOME=${GRABBIT_HOME:-$HOME/.local/share/grabbit/kali}
+R=${GRABBIT_GEN:-$GRABBIT_HOME/current}
+# Raw mode's helper takes the environment by name: <name> of ~/.local/share/grabbit/<name>.
+box=${GRABBIT_HOME%/}; box=${box##*/}
+case $box in ''|-*|*[!A-Za-z0-9_-]*) box= ;; esac
+
+self=${0##*/}
+case $self in grabbit-run|.grabbit-run) ;; *) set -- "$self" "$@" ;; esac
+case ${1:-} in sudo|doas) elev=$1; shift; GRABBIT_RAW=1 ;; esac
+[ $# -gt 0 ] || set -- bash
+
+if [ "$(id -u)" = 0 ]; then
+  # Started as root by doas or sudo (which have already reset the environment): read nothing of
+  # yours, run nothing else, just hand over to the root-owned helper.
+  [ -n "${DOAS_USER:-}${SUDO_USER:-}" ] || { echo "grabbit-run: run as yourself, or via doas/sudo for raw mode" >&2; exit 1; }
+  H=/usr/local/libexec/grabbit-raw
+  [ -x "$H" ] || { echo "grabbit-run: raw mode needs $H (see raw/ in the grabbit repo)" >&2; exit 1; }
+  hargs=()
+  [ -n "${TERM:-}" ] && hargs+=(--env "TERM=$TERM")
+  [ -n "${DISPLAY:-}" ] && hargs+=(--env "DISPLAY=$DISPLAY")
+  [ -d /usr/share/terminfo ] && hargs+=(--terminfo /usr/share/terminfo)   # host terminal types (xterm-kitty)
+  # Only the name goes to the helper, which resolves it under the caller's own home.
+  case ${GRABBIT_HOME%/} in
+    */.local/share/grabbit/"$box") [ -n "$box" ] && hargs+=(--box "$box") ;;
+  esac
+  [ ${#hargs[@]} -gt 0 ] && [ "${hargs[-2]}" = --box ] || {
+    echo "grabbit-run: raw mode works only on environments in ~/.local/share/grabbit" >&2; exit 1; }
+  exec "$H" "${hargs[@]}" current "$PWD" -- "$@"
+fi
+
+if [ ! -d "$R/usr" ]; then
+  echo "grabbit-run: no generation at $R (run: grabbit sync)" >&2; exit 1
+fi
+if [ -x /usr/bin/bwrap ]; then B=/usr/bin/bwrap
+else B=$(command -v bwrap) || { echo "grabbit-run: bwrap not found" >&2; exit 1; }
+fi
+
+uid=$(id -u) gid=$(id -g)
+read -r su sc < <(awk -F: -v u="$(id -un)" '$1==u{print $2, $3; exit}' /etc/subuid)
+read -r sg gc < <(awk -F: -v u="$(id -un)" '$1==u{print $2, $3; exit}' /etc/subgid)
+[ -n "$sc" ] && [ -n "$gc" ] || { echo "grabbit-run: no /etc/subuid or /etc/subgid entry" >&2; exit 1; }
+# Inner 0..uid-1 and uid+1.. go to the subordinate range; inner uid stays your uid.
+MAP=(--map-users="0:$su:$uid" --map-users="$uid:$uid:1" --map-users="$((uid+1)):$((su+uid+1)):$((sc-uid-1))"
+     --map-groups="0:$sg:$gid" --map-groups="$gid:$gid:1" --map-groups="$((gid+1)):$((sg+gid+1)):$((gc-gid-1))")
+
+# A home outside /home (/var/lib/x) is bound at its own path; grabbit creates the
+# mount point in each generation (the rootfs is read-only here, so bwrap cannot).
+home_c=$(realpath -e "$HOME" 2>/dev/null) || home_c=$HOME
+homes_c=$(realpath -e /home 2>/dev/null) || homes_c=/home
+case $home_c/ in "$homes_c"/*) home_c= ;; esac
+case $PWD in /home/*|/tmp/*|/tmp|/run/*|"$homes_c"/*) cwd=$PWD ;; *) cwd=$HOME ;; esac
+if [ -n "$home_c" ]; then case $PWD/ in "$home_c"/*) cwd=$PWD ;; esac; fi
+if [ "${GRABBIT_ROOT:-0}" = 1 ]; then
+  # Builds: a clean environment (no tokens from your shell), a private /dev (no access to
+  # your terminals or /dev/shm) and HOME=/root, so hook installs land inside the rootfs.
+  ARGS=(--clearenv --dev /dev)
+  for v in TERM EXCLUDE SOURCES MINIMAL RECOMMENDS LOCALES; do
+    [ -n "${!v+set}" ] && ARGS+=(--setenv "$v" "${!v}")
+  done
+  ARGS+=(--setenv HOME /root)
+else
+  ARGS=(--dev-bind /dev /dev --setenv HOME "$HOME")
+fi
+ARGS+=(--unshare-pid --proc /proc --ro-bind /sys /sys
+      --ro-bind /etc/resolv.conf /etc/resolv.conf --ro-bind /etc/hosts /etc/hosts
+      --share-net --die-with-parent
+      --setenv PATH /usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+      --setenv SHELL /bin/bash)
+# Your locale (LANG, LC_*) when this generation has each one compiled (en_US.utf8 under
+# /usr/lib/locale) or is Alpine (musl takes any name); otherwise, and in builds, C.UTF-8.
+locale_dir() {
+  local l=$1 m= c
+  case $l in *@*) m=@${l#*@}; l=${l%@*} ;; esac
+  case $l in *.*) c=${l#*.}; c=${c//[^[:alnum:]]/}; c=${c,,}; [[ $c = *[!0-9]* ]] || c=iso$c; l=${l%%.*}.$c ;; esac
+  printf %s "$l$m"
+}
+loc_ok=0
+if [ "${GRABBIT_ROOT:-0}" != 1 ]; then
+  loc_ok=1
+  for v in LANG LC_ALL LC_CTYPE LC_NUMERIC LC_TIME LC_COLLATE LC_MONETARY LC_MESSAGES LC_PAPER \
+           LC_NAME LC_ADDRESS LC_TELEPHONE LC_MEASUREMENT LC_IDENTIFICATION; do
+    l=${!v:-}
+    case $l in
+      ""|C.*) ;;
+      C|POSIX) loc_ok=0 ;;   # not UTF-8: C.UTF-8 as before
+      *) [ -e "$R/etc/alpine-release" ] || [ -d "$R/usr/lib/locale/$(locale_dir "$l")" ] || loc_ok=0 ;;
+    esac
+  done
+fi
+if [ $loc_ok = 1 ]; then
+  [ -n "${LANG:-}${LC_ALL:-}" ] || ARGS+=(--setenv LANG C.UTF-8)
+else
+  ARGS+=(--setenv LC_ALL C.UTF-8)
+fi
+# Host-only loader/interpreter settings (Nix store, Gentoo JVM) would break Kali tools.
+for v in LD_LIBRARY_PATH LD_PRELOAD JAVA_HOME JAVAC OCL_ICD_VENDORS PYTHONPATH PYTHONHOME \
+         PERL5LIB GEM_HOME GEM_PATH RUBYLIB NODE_PATH LOCALE_ARCHIVE LOCALE_ARCHIVE_2_27 GI_TYPELIB_PATH; do
+  ARGS+=(--unsetenv "$v")
+done
+ARGS+=(--setenv XDG_DATA_DIRS /usr/local/share:/usr/share)
+# Java (AWT/Swing: ghidra, jadx-gui, burp) paints a blank window on non-reparenting window
+# managers (tiling Wayland WMs through XWayland); harmless elsewhere. Yours wins if set.
+[ -n "${_JAVA_AWT_WM_NONREPARENTING+set}" ] || ARGS+=(--setenv _JAVA_AWT_WM_NONREPARENTING 1)
+# The host's time zone (images default to UTC, Arch's has no /etc/localtime); yours wins if
+# TZ is set. A zone name, so the image's own tzdata answers it.
+if [ -z "${TZ:-}" ] && tz=$(readlink -f /etc/localtime 2>/dev/null) && [ "${tz#*/zoneinfo/}" != "$tz" ]; then
+  ARGS+=(--setenv TZ "${tz#*/zoneinfo/}")
+fi
+# Host terminal descriptions (kitty sets TERMINFO=/usr/lib64/kitty/terminfo) go on the mount
+# point every build creates; ncurses still falls back to Kali's own terminfo after it.
+if [ "${GRABBIT_ROOT:-0}" != 1 ] && [ -n "${TERMINFO:-}" ] && [ -d "$TERMINFO" ] && [ -d "$R/usr/lib/kbinbox/terminfo" ]; then
+  ARGS+=(--ro-bind "$TERMINFO" /usr/lib/kbinbox/terminfo --setenv TERMINFO /usr/lib/kbinbox/terminfo)
+else
+  ARGS+=(--unsetenv TERMINFO)
+fi
+
+# The sandbox has its own PID namespace, which dies with the command. Launchers that fork
+# into the background (ghidra's launch.sh bg) would lose their app, so stay alive while
+# anything the command left behind is still running; plain CLI tools exit as before.
+LINGER=(bash -c '"$@"; rc=$?
+  while :; do
+    n=0; for p in /proc/[0-9]*; do case ${p#/proc/} in 1|$$) ;; *) n=$((n+1)) ;; esac; done
+    [ "$n" -gt 0 ] || exit "$rc"; sleep 1
+  done' grabbit-run)
+raw=() binds=() exports=() elevate=
+CFG=${GRABBIT_CONFIG:-$GRABBIT_HOME/live.conf}
+if [ -f "$CFG" ]; then
+  if bash -n "$CFG" 2>/dev/null; then
+    # shellcheck disable=SC1090
+    . "$CFG"
+  else
+    echo "grabbit-run: syntax error in $CFG; ignoring its raw=() and binds=()" >&2
+  fi
+fi
+# exports=("certipy=certipy-ad"): a PATH name for a command with another name inside.
+for e in "${exports[@]}"; do
+  case $e in "$1="?*) set -- "${e#*=}" "${@:2}"; break ;; esac
+done
+if [ "${GRABBIT_ROOT:-0}" != 1 ] && [ -z "${GRABBIT_RAW+set}" ]; then
+  for c in "${raw[@]}"; do [ "$c" = "$1" ] && GRABBIT_RAW=1 && break; done
+fi
+# Host NVIDIA compute libraries (they need only glibc) so GPU tools like hashcat work.
+if [ "${GRABBIT_ROOT:-0}" != 1 ] && [ -e /dev/nvidiactl ] && [ -d "$R/usr/lib/kbinbox/nvidia" ]; then
+  nv=0
+  for f in libnvidia-opencl.so.1 libcuda.so.1 libnvidia-ptxjitcompiler.so.1 libnvidia-nvvm.so.4; do
+    for d in /usr/lib64 /usr/lib /usr/lib/x86_64-linux-gnu; do
+      if [ -e "$d/$f" ] && [ -e "$R/usr/lib/kbinbox/nvidia/$f" ]; then
+        ARGS+=(--ro-bind "$d/$f" "/usr/lib/kbinbox/nvidia/$f"); nv=1; break
+      fi
+    done
+  done
+  [ $nv = 1 ] && ARGS+=(--setenv LD_LIBRARY_PATH /usr/lib/kbinbox/nvidia)
+fi
+if [ "${GRABBIT_ROOT:-0}" = 1 ]; then
+  # Builds never see host files: package scripts (systemd-tmpfiles, postinst) run as
+  # namespace root and must not touch your /home, /tmp or /run.
+  ARGS+=(--perms 1777 --tmpfs /tmp --perms 0755 --tmpfs /run --chdir /)
+elif [ "${GRABBIT_RAW:-0}" != 1 ]; then   # raw mode: the helper builds its own view
+  [ -d /home ] && ARGS+=(--bind /home /home)
+  # Silverblue: /home -> /var/home and homes live at the real path; bind it there too.
+  if [ -d /home ] && [ "$homes_c" != /home ]; then
+    if [ -d "$R$homes_c" ]; then ARGS+=(--bind /home "$homes_c")
+    else
+      echo "grabbit-run: this generation has no mount point for $homes_c (run: grabbit env NAME switch)" >&2
+      case $cwd/ in "$homes_c"/*) cwd=/ ;; esac
+    fi
+  fi
+  ARGS+=(--bind /tmp /tmp --bind /run /run)
+  # Your system fonts, beside the generation's own (fontconfig reads /usr/local/share/fonts);
+  # ~/.local/share/fonts and ~/.config/fontconfig come with your home.
+  if [ -d /usr/share/fonts ] && [ -d "$R/usr/local/share/fonts/host" ]; then
+    ARGS+=(--ro-bind /usr/share/fonts /usr/local/share/fonts/host)
+  fi
+  if [ -n "$home_c" ]; then
+    if [ -d "$R$home_c" ]; then ARGS+=(--bind "$home_c" "$home_c")
+    else
+      echo "grabbit-run: this generation has no mount point for $home_c (run: grabbit env NAME switch)" >&2
+      case $cwd/ in "$home_c"/*) cwd=/ ;; esac
+    fi
+  fi
+  ARGS+=(--chdir "$cwd")
+  for b in "${binds[@]}"; do
+    case $b in /*) ;; *) continue ;; esac
+    [ -e "$b" ] || continue
+    if [ -e "$R$b" ]; then ARGS+=(--bind "$b" "$b")
+    else echo "grabbit-run: this generation has no mount point for $b (run: grabbit env NAME switch)" >&2; fi
+  done
+fi
+
+if [ "${GRABBIT_RAW:-0}" = 1 ]; then
+  # doas/sudo run only the root-owned helper (source: raw/ in the grabbit repo). It builds the
+  # sandbox itself and drops to your uid and host groups with just the network capabilities
+  # before running anything from the generation, which you can write to. It takes an
+  # environment name and a generation number under ~/.local/share/grabbit, never a path, and
+  # ignores binds=().
+  H=/usr/local/libexec/grabbit-raw
+  [ -x "$H" ] && [ "$(stat -c %u "$H")" = 0 ] || {
+    echo "grabbit-run: raw mode needs the root-owned helper $H (see raw/ in the grabbit repo)" >&2; exit 1; }
+  def=$HOME/.local/share/grabbit/$box
+  [ -n "$box" ] && [ "${GRABBIT_HOME%/}" = "$def" ] || {
+    echo "grabbit-run: raw mode works only on environments in $HOME/.local/share/grabbit (not $GRABBIT_HOME)" >&2; exit 1; }
+  case ${GRABBIT_GEN:-} in
+    '') g=current ;;
+    "$def"/gens/*) g=${GRABBIT_GEN#"$def"/gens/} ;;
+  esac
+  case ${g:-x} in current) ;; *[!0-9]*)
+    echo "grabbit-run: raw mode works only on generations in $def/gens" >&2; exit 1 ;; esac
+  hargs=(--box "$box")
+  for v in TERM COLORTERM DISPLAY WAYLAND_DISPLAY XDG_RUNTIME_DIR XDG_SESSION_TYPE QT_QPA_PLATFORM; do
+    [ -n "${!v:-}" ] && hargs+=(--env "$v=${!v}")
+  done
+  [ -n "${TERMINFO:-}" ] && hargs+=(--terminfo "$TERMINFO")
+  # Installed setuid root (install -o root -g <your group> -m 4750): no doas/sudo, no rule.
+  [ -u "$H" ] && exec "$H" "${hargs[@]}" "$g" "$cwd" -- "$@"
+  [ -n "${elev:-}" ] || elev=${elevate:-}
+  [ -n "$elev" ] || if command -v doas >/dev/null; then elev=doas; else elev=sudo; fi
+  case $elev in doas|sudo) ;; *) echo "grabbit-run: elevate= must be doas or sudo" >&2; exit 1 ;; esac
+  exec "$elev" "$H" "${hargs[@]}" "$g" "$cwd" -- "$@"
+fi
+# GRABBIT_PKG_LISTS: package indexes shared across generations instead of copied into each
+# one, bound at GRABBIT_LISTS_AT (default apt's; pacman: /var/lib/pacman/sync).
+lists_at=${GRABBIT_LISTS_AT:-/var/lib/apt/lists}
+if [ -n "${GRABBIT_PKG_LISTS:-}" ]; then
+  if [ "${GRABBIT_ROOT:-0}" = 1 ]; then ARGS+=(--bind "$GRABBIT_PKG_LISTS" "$lists_at")
+  else ARGS+=(--ro-bind "$GRABBIT_PKG_LISTS" "$lists_at"); fi
+fi
+if [ "${GRABBIT_ROOT:-0}" = 1 ]; then
+  # GRABBIT_PKG_CACHE: host dir shared across generations so builds never re-download a
+  # package, bound at GRABBIT_CACHE_AT (default apt's; pacman: /var/cache/pacman/pkg).
+  [ -n "${GRABBIT_PKG_CACHE:-}" ] && ARGS+=(--bind "$GRABBIT_PKG_CACHE" "${GRABBIT_CACHE_AT:-/var/cache/apt/archives}")
+  exec unshare --user "${MAP[@]}" --setuid 0 --setgid 0 "$B" --bind "$R" / "${ARGS[@]}" -- "$@"
+fi
+# No --setgid here: it would drop your supplementary groups (video for /dev/nvidia*, /dev/dri).
+exec unshare --user "${MAP[@]}" --setuid 0 "$B" --ro-bind "$R" / "${ARGS[@]}" -- \
+  setpriv --reuid "$uid" --regid "$gid" --keep-groups -- "${LINGER[@]}" "$@"   # keep host groups (video/render for /dev/dri)
