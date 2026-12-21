@@ -2,8 +2,10 @@
 
 grabbit is a declarative user-level package manager written in Rust: `packages.yaml` holds the
 wanted state, `grabbit.lock` pins versions, and `grabbit sync` makes the disk match. See
-`README.md` for the user-facing description. `AGENTS.md` is a link to this file. This
-directory is **not a git repo**: back up a file before a risky edit.
+`README.md` for the overview. User docs live in `docs/` (one page per topic, plain `Page.md`
+links); `.github/workflows/wiki.yml` copies them over the GitHub wiki on push, so never edit the
+wiki. A user-visible change updates the matching `docs/` page. `AGENTS.md` is a link to this
+file. Git repo: github.com/zarnuq/grabbit (public); commits and pushes need the user's OK.
 
 ## Build and check
 
