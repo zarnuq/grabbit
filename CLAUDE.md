@@ -4,7 +4,10 @@ grabbit is a declarative user-level package manager written in Rust: `packages.y
 wanted state, `grabbit.lock` pins versions, and `grabbit sync` makes the disk match. See
 `README.md` for the overview. User docs live in `docs/` (one page per topic, plain `Page.md`
 links); `.github/workflows/wiki.yml` copies them over the GitHub wiki on push, so never edit the
-wiki. A user-visible change updates the matching `docs/` page. `AGENTS.md` is a link to this
+wiki. `.github/workflows/release.yml` builds static musl binaries (x86_64, aarch64)
+on every push to main that touches code and publishes release `v<version>-<run number>`; the
+install docs fetch `releases/latest/download/grabbit-<arch>-unknown-linux-musl.tar.gz`, so
+keep those asset names. A user-visible change updates the matching `docs/` page. `AGENTS.md` is a link to this
 file. Git repo: github.com/zarnuq/grabbit (public); commits and pushes need the user's OK.
 
 ## Build and check

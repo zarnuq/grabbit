@@ -1,0 +1,63 @@
+# Builds static (musl) binaries on every push to main and publishes them as a GitHub release
+# tagged v<Cargo version>-<run number>, so the newest is always at
+# releases/latest/download/grabbit-<arch>-unknown-linux-musl.tar.gz. Keeps the newest 10.
+name: release
+on:
+  push:
+    branches: [main]
+    paths: [src/**, runner/**, tests/**, Cargo.toml, Cargo.lock, .github/workflows/release.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency: release
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - { target: x86_64-unknown-linux-musl, os: ubuntu-24.04, test: true }
+          - { target: aarch64-unknown-linux-musl, os: ubuntu-24.04-arm, test: false }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust toolchain
+        run: rustup toolchain install stable --profile minimal --target ${{ matrix.target }} && rustup default stable
+      - name: Test
+        if: matrix.test
+        run: cargo test --release --locked
+      - name: Build
+        run: cargo build --release --locked --target ${{ matrix.target }}
+      - name: Package
+        run: |
+          mkdir dist
+          f=grabbit-${{ matrix.target }}.tar.gz
+          tar -C target/${{ matrix.target }}/release -czf "dist/$f" grabbit
+          (cd dist && sha256sum "$f" > "$f.sha256")
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target }}
+          path: dist/*
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publish
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          tag="v$version-$GITHUB_RUN_NUMBER"
+          gh release create "$tag" dist/* --target "$GITHUB_SHA" --title "$tag" --notes "Built from $GITHUB_SHA."
+      - name: Keep the newest 10 builds
+        run: |
+          gh release list --limit 200 --json tagName,createdAt \
+            --jq '[.[] | select(.tagName | test("^v[0-9.]+-[0-9]+$"))] | sort_by(.createdAt) | reverse | .[10:] | .[].tagName' |
+            while read -r t; do gh release delete "$t" --cleanup-tag --yes; done
