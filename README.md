@@ -26,15 +26,14 @@ links it used to put there.
 ## Install
 
 ```sh
-a=grabbit-$(uname -m)-unknown-linux-musl.tar.gz
-mkdir -p ~/.local/bin ~/.config/grabbit
-curl -fsSL "https://github.com/zarnuq/grabbit/releases/latest/download/$a" | tar -xz -C ~/.local/bin grabbit
-curl -fsSL https://raw.githubusercontent.com/zarnuq/grabbit/main/packages.example.yaml -o ~/.config/grabbit/packages.yaml   # then edit
+curl -fsSL https://raw.githubusercontent.com/zarnuq/grabbit/main/install.sh | sh
+$EDITOR ~/.config/grabbit/packages.yaml
 grabbit sync
 ```
 
-Static binaries for x86_64 and aarch64 are built on every push to `main`. To check the
-download's checksum or build from source instead, see [Installation](docs/Installation.md).
+`install.sh` puts the newest static release binary (x86_64 or aarch64, built on every push to
+`main`) in `~/.local/bin` after checking its checksum, and the example config in place unless
+you already have one. To build from source instead, see [Installation](docs/Installation.md).
 
 Environments also need `bwrap`, `unshare`, `curl`, `tar` and `hardlink`. They also need
 entries for you in `/etc/subuid` and `/etc/subgid`. grabbit writes its runner into the store

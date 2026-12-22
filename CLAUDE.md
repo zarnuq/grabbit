@@ -7,7 +7,8 @@ links); `.github/workflows/wiki.yml` copies them over the GitHub wiki on push, s
 wiki. `.github/workflows/release.yml` builds static musl binaries (x86_64, aarch64)
 on every push to main that touches code and publishes release `v<version>-<run number>`; the
 install docs fetch `releases/latest/download/grabbit-<arch>-unknown-linux-musl.tar.gz`, so
-keep those asset names. A user-visible change updates the matching `docs/` page. `AGENTS.md` is a link to this
+keep those asset names. `install.sh` (curl | sh) fetches them too; it never overwrites an
+existing packages.yaml. A user-visible change updates the matching `docs/` page. `AGENTS.md` is a link to this
 file. Git repo: github.com/zarnuq/grabbit (public); commits and pushes need the user's OK.
 
 ## Build and check
