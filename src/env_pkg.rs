@@ -13,7 +13,7 @@ use crate::{Pkg, Res, run, run_with_input, verify};
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::{CString, OsString, c_char, c_int};
+use std::ffi::{CString, OsString, c_int, c_long, c_uint};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, Write};
 use std::os::unix::ffi::OsStrExt;
@@ -35,14 +35,19 @@ const ACTIVE_BIN: &str = "current/gen.bin";
 
 /// Exchange directory entries in one operation, including a directory and a symlink.
 pub fn exchange_paths(a: &Path, b: &Path) -> std::io::Result<()> {
+    // the raw syscall: musl (the static release builds) has no renameat2 wrapper
     unsafe extern "C" {
-        fn renameat2(olddirfd: c_int, oldpath: *const c_char, newdirfd: c_int, newpath: *const c_char, flags: u32) -> c_int;
+        fn syscall(number: c_long, ...) -> c_long;
     }
+    #[cfg(target_arch = "x86_64")]
+    const SYS_RENAMEAT2: c_long = 316;
+    #[cfg(target_arch = "aarch64")]
+    const SYS_RENAMEAT2: c_long = 276;
     const AT_FDCWD: c_int = -100;
-    const RENAME_EXCHANGE: u32 = 2;
+    const RENAME_EXCHANGE: c_uint = 2;
     let a = CString::new(a.as_os_str().as_bytes())?;
     let b = CString::new(b.as_os_str().as_bytes())?;
-    if unsafe { renameat2(AT_FDCWD, a.as_ptr(), AT_FDCWD, b.as_ptr(), RENAME_EXCHANGE) } == 0 {
+    if unsafe { syscall(SYS_RENAMEAT2, AT_FDCWD, a.as_ptr(), AT_FDCWD, b.as_ptr(), RENAME_EXCHANGE) } == 0 {
         Ok(())
     } else {
         Err(std::io::Error::last_os_error())
@@ -3094,6 +3099,19 @@ fi
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exchange_swaps_a_dir_and_a_symlink() {
+        let d = std::env::temp_dir().join(format!("grabbit-xchg-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(d.join("dir")).unwrap();
+        symlink("target", d.join("link")).unwrap();
+        exchange_paths(&d.join("dir"), &d.join("link")).unwrap();
+        assert!(fs::symlink_metadata(d.join("link")).unwrap().is_dir());
+        assert_eq!(fs::read_link(d.join("dir")).unwrap(), Path::new("target"));
+        assert!(exchange_paths(&d.join("dir"), &d.join("missing")).is_err());
+        fs::remove_dir_all(&d).unwrap();
+    }
 
     #[test]
     fn image_refs() {
