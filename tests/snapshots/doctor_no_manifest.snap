@@ -1,0 +1,14 @@
+---
+source: tests/cli.rs
+expression: "text.join(\"\\n\\n\")"
+---
+$ grabbit doctor
+exit: 1
+--- stdout
+problem  manifest [ROOT]/config/grabbit/packages.yaml is missing
+         Fix: create packages.yaml with the sources described in Configuration.md
+tools    [N] / [N] available
+--- stderr
+error: doctor found 1 local problem(s)
+--- store
+bin/

@@ -12,6 +12,8 @@
 | `^u`, `^w` | clear the line, delete a word |
 | Esc, `^c` | quit |
 
+Enter and `^l` wait for results from the current query.
+
 ## On the command line
 
 ```sh
@@ -59,3 +61,9 @@ grabbit add flathub:com.usebottles.bottles
 ```
 
 `add` writes the entry into the right section of `packages.yaml`, keeping your comments and layout, checks that the file still loads, then runs `sync`. If the sync fails, the entry stays in the file.
+
+`grabbit remove SOURCE:NAME` is the reverse: it deletes the entry the same way and syncs. See [Commands](Commands.md).
+
+`add` also takes the sources search doesn't cover, by id: `grabbit add gitlab:gitlab-org/cli`, `grabbit add go:golang.org/x/tools/cmd/goimports`, `grabbit add gem:rubocop`.
+
+`add lib:NAME` appends to the first PyPI `libs` list. Inline mappings such as `python: { libs: [requests] }` and block lists both work.

@@ -1,0 +1,218 @@
+//! Transcript tests: each runs grabbit in a throwaway HOME and snapshots the whole transcript
+//! (command, exit status, stdout, stderr, store tree) in tests/snapshots/. A change in any of
+//! them fails with a full diff. After a deliberate change, rerun with `INSTA_UPDATE=always`
+//! and read the snapshot diff before committing it.
+
+mod common;
+
+use common::Fixture;
+use std::fs::{self, File};
+use std::os::unix::fs::symlink;
+
+/// Snapshot several transcripts as one, so related cases read top to bottom.
+fn snap(name: &str, f: &Fixture, runs: &[&[&str]]) {
+    let text: Vec<String> = runs.iter().map(|args| f.transcript(args)).collect();
+    insta::with_settings!({
+        // the host's tool count depends on what the test machine has installed
+        filters => vec![(r"tools +\d+ / \d+ available", "tools    [N] / [N] available")],
+        prepend_module_to_snapshot => false,
+    }, {
+        insta::assert_snapshot!(name, text.join("\n\n"));
+    });
+}
+
+// ---------- help and usage ----------
+
+#[test]
+fn help_pages() {
+    let f = Fixture::new();
+    snap("help_pages", &f, &[
+        &["--help"],
+        &["help", "sync"],
+        &["doctor", "--help"],
+        &["why", "--help"],
+        &["env", "--help"],
+        &["env", "x", "run", "--help"],
+    ]);
+}
+
+#[test]
+fn usage_errors() {
+    let f = Fixture::new();
+    f.manifest("{}\n");
+    snap("usage_errors", &f, &[
+        &[],
+        &["frobnicate"],
+        &["sync", "--bogus"],
+        &["sync", "--dry-run", "extra"],
+        &["doctor", "extra"],
+        &["why"],
+        &["why", "a", "b"],
+        &["why", "dir/cmd"],
+        &["why", ".."],
+        &["env", "kali", "run", "--"],
+        &["env", "nope", "run", "--", "true"],
+    ]);
+}
+
+// ---------- sync --dry-run ----------
+
+#[test]
+fn dry_run_with_nothing_to_do() {
+    let f = Fixture::new();
+    f.manifest("{}\n");
+    snap("dry_run_empty", &f, &[&["sync", "--dry-run"]]);
+    f.seed();
+    f.manifest("github:\n  demo: { src: owner/demo, bin: [demo] }\n");
+    snap("dry_run_in_sync", &f, &[&["sync", "--dry-run"]]);
+}
+
+#[test]
+fn dry_run_lists_installs_removals_and_env_builds() {
+    let f = Fixture::new();
+    f.seed();
+    f.install("keep", "2", "keep");
+    let config = "github:\n  keep: { src: owner/keep, bin: [keep] }\n  pending: owner/pending\nalpine:\n  packages: {jq: null}\n";
+    f.manifest(config);
+    let lock = fs::read(f.path("config/grabbit/grabbit.lock")).unwrap();
+    let before = f.tree("data/grabbit");
+    snap("dry_run_changes", &f, &[&["sync", "--dry-run"]]);
+    assert_eq!(f.tree("data/grabbit"), before, "dry run changed the store");
+    assert_eq!(fs::read(f.path("config/grabbit/grabbit.lock")).unwrap(), lock, "dry run changed the lock");
+    assert_eq!(fs::read_to_string(f.path("config/grabbit/packages.yaml")).unwrap(), config);
+}
+
+#[test]
+fn dry_run_shows_a_relink_to_another_provider() {
+    let f = Fixture::new();
+    f.install("one", "1", "tool");
+    f.install("two", "1", "tool");
+    // the profile points at two's copy; dropping two hands `tool` back to one
+    f.manifest("github:\n  one: { src: owner/one, bin: [tool] }\n");
+    snap("dry_run_relink", &f, &[&["sync", "--dry-run"]]);
+}
+
+#[test]
+fn dry_run_refuses_a_broken_manifest() {
+    let f = Fixture::new();
+    f.manifest("github:\n  x: { bogus: 1 }\n");
+    snap("dry_run_broken_manifest", &f, &[&["sync", "--dry-run"]]);
+}
+
+// ---------- doctor ----------
+
+#[test]
+fn doctor_on_a_healthy_store() {
+    let f = Fixture::new();
+    f.seed();
+    f.manifest("github:\n  demo: { src: owner/demo, bin: [demo] }\n");
+    snap("doctor_healthy", &f, &[&["doctor"]]);
+}
+
+#[test]
+fn doctor_without_a_manifest() {
+    let f = Fixture::new();
+    snap("doctor_no_manifest", &f, &[&["doctor"]]);
+}
+
+#[test]
+fn doctor_with_a_broken_manifest() {
+    let f = Fixture::new();
+    f.manifest("github:\n  x: { bogus: 1 }\n");
+    snap("doctor_broken_manifest", &f, &[&["doctor"]]);
+}
+
+#[test]
+fn doctor_finds_dangling_links_and_leftover_staging() {
+    let f = Fixture::new();
+    f.seed();
+    f.manifest("github:\n  demo: { src: owner/demo, bin: [demo] }\n");
+    symlink(f.path("data/grabbit/gone/1/gone"), f.path("data/grabbit/bin/gone")).unwrap();
+    f.write("data/grabbit/bin.new/x", "");
+    f.write("config/grabbit/grabbit.lock.tmp", "");
+    f.write("data/grabbit/demo/.dl-123", "");
+    snap("doctor_problems", &f, &[&["doctor"]]);
+}
+
+#[test]
+fn doctor_reports_skipped_checks_while_a_writer_runs() {
+    let f = Fixture::new();
+    f.seed();
+    f.manifest("github:\n  demo: { src: owner/demo, bin: [demo] }\n");
+    let writer = File::create(f.path("data/grabbit/.lock")).unwrap();
+    writer.lock().unwrap();
+    snap("doctor_locked", &f, &[&["doctor"]]);
+}
+
+// ---------- why ----------
+
+#[test]
+fn why_traces_packages_clashes_and_path() {
+    let f = Fixture::new();
+    f.install("one", "1", "tool");
+    f.install("two", "3", "tool");
+    f.manifest("github:\n  one: { src: owner/one, bin: [tool] }\n  two: { src: owner/two, bin: [tool] }\n");
+    f.write("data/grabbit/bin/handmade", "");
+    snap("why", &f, &[
+        &["why", "tool"],
+        &["why", "handmade"],
+        &["why", "curl"],
+        &["why", "no-such-command-anywhere"],
+    ]);
+}
+
+#[test]
+fn why_names_a_store_entry_outside_the_manifest() {
+    let f = Fixture::new();
+    f.seed();
+    f.manifest("{}\n");
+    f.write("config/grabbit/grabbit.lock", "");
+    snap("why_orphan", &f, &[&["why", "demo"]]);
+}
+
+// ---------- list, info, remove ----------
+
+#[test]
+fn list_and_info_show_sources_holds_and_versions() {
+    let f = Fixture::new();
+    f.seed();
+    f.manifest("github:\n  demo: { src: owner/demo, bin: [demo], hold: \"1\" }\n  new: owner/new\nnpm:\n  semver: { hold: true }\nalpine:\n  packages: {jq: null}\n");
+    snap("list_info", &f, &[
+        &["list"],
+        &["info", "demo"],
+        &["info", "github:owner/new"],
+        &["info", "jq"],
+        &["info", "nope"],
+        &["info"],
+    ]);
+}
+
+#[test]
+fn remove_edits_packages_yaml_and_syncs() {
+    let f = Fixture::new();
+    f.install("keep", "1", "keep");
+    f.install("gone", "2", "gone");
+    let config = "# mine\ngithub:\n  keep: { src: owner/keep, bin: [keep] }\n  # going\n  gone:\n    src: owner/gone\n    bin: [gone]\n\nnpm:\n";
+    f.manifest(config);
+    snap("remove", &f, &[&["remove", "nope:x"], &["remove"], &["remove", "github:owner/gone"]]);
+    assert_eq!(
+        fs::read_to_string(f.path("config/grabbit/packages.yaml")).unwrap(),
+        config.replace("  gone:\n    src: owner/gone\n    bin: [gone]\n", "")
+    );
+}
+
+// ---------- the read-only commands write nothing ----------
+
+#[test]
+fn read_only_commands_leave_the_store_alone() {
+    let f = Fixture::new();
+    f.seed();
+    let config = "github:\n  demo: { src: owner/demo, bin: [demo] }\n  new: owner/new\nalpine:\n  packages: {jq: null}\n";
+    f.manifest(config);
+    let before = f.tree("data/grabbit");
+    for args in [&["sync", "--dry-run"][..], &["doctor"], &["why", "demo"], &["why", "jq"], &["list"], &["info", "demo"], &["info", "jq"]] {
+        f.run(args);
+        assert_eq!(f.tree("data/grabbit"), before, "grabbit {} changed the store", args.join(" "));
+        assert!(!f.path("data/grabbit/.lock").exists(), "grabbit {} created the writer lock", args.join(" "));
+    }
+}

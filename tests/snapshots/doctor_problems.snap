@@ -1,0 +1,25 @@
+---
+source: tests/cli.rs
+expression: "text.join(\"\\n\\n\")"
+---
+$ grabbit doctor
+exit: 1
+--- stdout
+tools    [N] / [N] available
+problem  [ROOT]/data/grabbit/bin/gone -> [ROOT]/data/grabbit/gone/1/gone: No such file or directory (os error 2)
+         Fix: run grabbit sync to refresh the profile
+problem  leftover staging path [ROOT]/data/grabbit/bin.new
+         Fix: run grabbit sync to refresh the profile
+problem  leftover staging path [ROOT]/config/grabbit/grabbit.lock.tmp
+         Fix: run grabbit sync to publish the lockfile
+problem  leftover staging path [ROOT]/data/grabbit/demo/.dl-123
+         Fix: run grabbit sync to prune the staged package files
+--- stderr
+error: doctor found 4 local problem(s)
+--- store
+bin/demo -> [ROOT]/data/grabbit/demo/1/demo
+bin/gone -> [ROOT]/data/grabbit/gone/1/gone
+bin.new/x
+demo/.dl-123
+demo/1/.grabbit-ok
+demo/1/demo

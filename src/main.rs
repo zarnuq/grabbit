@@ -6,15 +6,20 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::{env, fs};
 
+mod doctor;
 mod env_pkg;
 mod help;
+mod list;
+mod preview;
 mod search;
 mod tui;
 mod ui;
+mod why;
 
 type Res<T> = Result<T, String>;
 
@@ -53,6 +58,54 @@ struct Pkg {
     /// github/feed: also link this path (~ allowed) to the install, for things that aren't
     /// commands (a Steam compatibility tool, a theme). Without `bin` nothing goes on PATH.
     dest: Option<String>,
+    /// `true`: keep the locked version (update skips it); `"1.2"`: newest version in 1.2.x
+    #[serde(default, deserialize_with = "hold_spec")]
+    hold: Option<Hold>,
+}
+
+#[derive(Clone, PartialEq, Debug)]
+enum Hold {
+    Keep,
+    Prefix(String),
+}
+
+fn hold_spec<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Hold>, D::Error> {
+    use serde::de::Error;
+    match serde_norway::Value::deserialize(d)? {
+        serde_norway::Value::Bool(true) => Ok(Some(Hold::Keep)),
+        serde_norway::Value::Bool(false) => Ok(None),
+        serde_norway::Value::String(p) if !p.trim_start_matches('v').is_empty() && p.len() <= 50 && p.chars().all(|c| c.is_ascii_alphanumeric() || "._-+".contains(c)) => {
+            Ok(Some(Hold::Prefix(p.trim_start_matches('v').to_string())))
+        }
+        // `hold: 1.10` would be the float 1.1
+        serde_norway::Value::Number(n) => Err(D::Error::custom(format!("quote the version: hold: \"{n}\""))),
+        _ => Err(D::Error::custom("hold is true, or a version prefix like \"1.2\"")),
+    }
+}
+
+/// `v` is `prefix` or starts with it at a component boundary (`1.2` takes 1.2, 1.2.7, 1.2-rc1).
+fn hold_matches(prefix: &str, v: &str) -> bool {
+    let v = v.trim_start_matches('v');
+    v.strip_prefix(prefix).is_some_and(|rest| rest.is_empty() || rest.starts_with(['.', '-', '+']))
+}
+
+/// Order versions as numbers part by part (1.10 after 1.9), text parts as text.
+fn version_key(v: &str) -> Vec<(u64, String)> {
+    v.trim_start_matches('v').split(['.', '-', '+', '_']).map(|p| match p.parse::<u64>() {
+        Ok(n) => (n, String::new()),
+        Err(_) => (0, p.to_string()),
+    }).collect()
+}
+
+/// The newest of `versions` the hold prefix takes; versions with letters (betas, rcs) only
+/// when the prefix has them too.
+fn newest_held<'a>(prefix: &str, versions: impl IntoIterator<Item = &'a str>) -> Option<&'a str> {
+    let pre = prefix.contains(|c: char| c.is_ascii_alphabetic());
+    // zq: "has a letter" stands in for "pre-release" across every registry; a stable version
+    // with letters (1.2.0-linux) is skipped unless the prefix names it.
+    versions.into_iter()
+        .filter(|v| hold_matches(prefix, v) && (pre || !v.trim_start_matches('v').contains(|c: char| c.is_ascii_alphabetic())))
+        .max_by_key(|v| version_key(v))
 }
 
 fn bin_spec<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<BTreeMap<String, String>>, D::Error> {
@@ -80,6 +133,12 @@ impl Pkg {
 #[derive(Serialize, Deserialize, Clone)]
 struct Lock {
     version: String,
+    /// Hash of the install inputs in packages.yaml.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    spec: Option<String>,
+    /// Different artifacts can share an upstream version. Legacy installs use the version as their directory.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    artifact: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -119,6 +178,18 @@ impl Paths {
     fn dir(&self, name: &str, version: &str) -> PathBuf {
         self.store.join(name).join(version.replace('/', "_"))
     }
+
+    fn installed_dir(&self, name: &str, lock: &Lock) -> PathBuf {
+        self.dir(name, lock.artifact.as_deref().unwrap_or(&lock.version))
+    }
+
+    fn write_guard(&self) -> Res<fs::File> {
+        fs::create_dir_all(&self.store).map_err(|e| e.to_string())?;
+        let path = self.store.join(".lock");
+        let file = fs::OpenOptions::new().create(true).write(true).truncate(false).open(&path).map_err(|e| e.to_string())?;
+        file.try_lock().map_err(|e| format!("{}: {e}", path.display()))?;
+        Ok(file)
+    }
 }
 
 fn main() {
@@ -129,26 +200,83 @@ fn main() {
 }
 
 fn cli() -> Res<()> {
-    let args: Vec<String> = env::args().skip(1).collect();
+    let raw_args: Vec<_> = env::args_os().skip(1).collect();
+    let (options, run_args) = match raw_args.as_slice() {
+        [env, _, run, separator, command @ ..] if env == "env" && run == "run" && separator == "--" => (&raw_args[..3], Some(command)),
+        _ => (raw_args.as_slice(), None),
+    };
+    let args: Vec<String> = options.iter().map(|s| s.to_str().map(String::from).ok_or("command options must be UTF-8")).collect::<Result<_, _>>()?;
     let cmd = args.first().map(String::as_str);
-    if let Some(code) = help_or_version(&args) {
+    if run_args.is_none() && let Some(code) = help_or_version(&args) {
         std::process::exit(code);
     }
-    if !matches!(cmd, Some("sync" | "update" | "check" | "env" | "search" | "add")) {
+    if !matches!(cmd, Some("sync" | "update" | "check" | "env" | "search" | "add" | "remove" | "list" | "info" | "doctor" | "why")) {
         let what = cmd.unwrap_or_default();
         eprintln!("{}", help::error(&format!("unrecognized subcommand '{what}'"), "grabbit [OPTIONS] <COMMAND>"));
         std::process::exit(2);
     }
     let paths = Paths::new()?;
-    let (pkgs, envs) = load_manifest(&paths.config)?;
+    let dry_run = cmd == Some("sync") && args.len() == 2 && args[1] == "--dry-run";
+    if cmd == Some("sync") && !dry_run && args.len() != 1 {
+        let bad = args[1..].iter().find(|&arg| arg != "--dry-run").unwrap_or(&args[1]);
+        return Err(help::usage_error(&format!("unexpected argument '{bad}'"), "grabbit sync [--dry-run]"));
+    }
+    if cmd == Some("env") && args.get(2).is_some_and(|arg| arg == "run")
+        && run_args.is_none_or(|args| args.first().is_none_or(|command| command.is_empty()))
+    {
+        return Err(help::usage_error("give a command after --", &help::env_usage("run")));
+    }
+    if cmd == Some("doctor") && args.len() != 1 {
+        return Err(help::usage_error(&format!("unexpected argument '{}'", args[1]), "grabbit doctor"));
+    }
+    if cmd == Some("why") && (args.len() != 2 || args[1].contains('/') || matches!(args[1].as_str(), "" | "." | "..")) {
+        return Err(help::usage_error("give one command name", "grabbit why COMMAND"));
+    }
+    if cmd == Some("list") && args.len() != 1 {
+        return Err(help::usage_error(&format!("unexpected argument '{}'", args[1]), "grabbit list"));
+    }
+    if cmd == Some("info") && args.len() != 2 {
+        return Err(help::usage_error("give one package", "grabbit info <NAME>"));
+    }
+    if cmd == Some("remove") && args.len() != 2 {
+        return Err(help::usage_error("give one SOURCE:NAME, as grabbit list shows it", "grabbit remove <SOURCE:NAME>"));
+    }
+    let guard = match cmd {
+        Some("sync" | "update" | "env" | "add" | "remove") if !dry_run && run_args.is_none() => Some(paths.write_guard()?),
+        _ => None,
+    };
+    let (pkgs, envs) = if cmd == Some("doctor") && !paths.config.try_exists().map_err(|e| format!("{}: {e}", paths.config.display()))? {
+        (BTreeMap::new(), BTreeMap::new())
+    } else if cmd == Some("doctor") {
+        match load_manifest(&paths.config) {
+            Ok(manifest) => manifest,
+            Err(e) => {
+                println!("problem  {e}\n         Fix: correct packages.yaml (keys are in Configuration.md), then run grabbit doctor again");
+                return Err("doctor stopped: the other checks need a readable packages.yaml".into());
+            }
+        }
+    } else {
+        load_manifest(&paths.config)?
+    };
     // Environment packages are built together per environment, not one by one.
     let (env_pkgs, plain): (BTreeMap<String, Pkg>, BTreeMap<String, Pkg>) =
         pkgs.into_iter().partition(|(_, p)| envs.contains_key(p.kind().0));
     let env_names: Vec<&str> = envs.keys().map(String::as_str).collect();
-    let ctx = |name: &str| {
+    let context = |name: &str, runner| {
         let users = env_pkgs.values().filter(|p| p.kind().0 == name).collect();
-        env_pkg::Ctx::new(name, &envs[name], users, &paths.store, env_pkg::install_runner(&paths.store)?)
+        env_pkg::Ctx::new(name, &envs[name], users, &paths.store, runner)
     };
+    let ctx = |name: &str| context(name, env_pkg::install_runner(&paths.store)?);
+    if let Some(command) = run_args {
+        let name = &args[1];
+        if !envs.contains_key(name) {
+            return Err(help::usage_error(&format!("unrecognized environment '{name}'"), &help::env_usage("run")));
+        }
+        let context = context(name, paths.store.join(".grabbit-run"))?;
+        let mut command = context.command(command)?;
+        env_pkg::install_runner(&paths.store)?;
+        return Err(format!("run in {name}: {}", command.exec()));
+    }
     if cmd == Some("search") {
         let tsv = args.iter().any(|a| a == "--plain");
         let words: Vec<&String> = args[1..].iter().filter(|a| *a != "--plain").collect();
@@ -176,7 +304,7 @@ fn cli() -> Res<()> {
         };
         let (section, name) = spec.split_once(':').ok_or_else(|| help::usage_error(&format!("'{spec}' is not SOURCE:NAME"), "grabbit add <SOURCE:NAME>"))?;
         if section == "lib" {
-            return add_lib(&paths, name, &plain_pkgs_and_envs(&env_pkgs, &plain));
+            return add_lib(&paths, name, &plain_pkgs_and_envs(&env_pkgs, &plain), guard);
         }
         let appimage = section == "appimage";
         if section == "flathub" && !flathub_id_ok(name) {
@@ -216,30 +344,68 @@ fn cli() -> Res<()> {
             }
             false => search::add_to_yaml(&text, section, name, is_env)?,
         };
-        let tmp = paths.config.with_extension("yaml.new");
-        fs::write(&tmp, &new).map_err(|e| e.to_string())?;
-        // the edited file must load, and the entry must be new
-        let check = load_manifest(&tmp).and_then(|(p, _)| match p.len() > pkgs_count(&env_pkgs, &plain) {
-            true => Ok(()),
-            false => Err(format!("{spec} is already in packages.yaml")),
+        return save_added(&paths, spec, &new, guard, |p| {
+            p.len() > pkgs_count(&env_pkgs, &plain)
         });
-        if let Err(e) = check {
-            let _ = fs::remove_file(&tmp);
-            return Err(e);
-        }
-        fs::rename(&tmp, &paths.config).map_err(|e| e.to_string())?;
-        eprintln!("{}", ui::step(format!("added {spec} to {}", paths.config.display())));
-        let me = env::current_exe().map_err(|e| e.to_string())?;
-        let ok = Command::new(me).arg("sync").status().is_ok_and(|s| s.success());
-        return if ok { Ok(()) } else { Err("sync failed; the entry stays in packages.yaml".into()) };
+    }
+    if cmd == Some("remove") {
+        return remove(&paths, &args[1], &plain, &env_pkgs, guard);
     }
     let mut lock: BTreeMap<String, Lock> = match fs::read_to_string(&paths.lock) {
         Ok(s) => toml::from_str(&s).map_err(|e| format!("{}: {e}", paths.lock.display()))?,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
         Err(e) => return Err(format!("{}: {e}", paths.lock.display())),
     };
+    for (name, entry) in &lock {
+        let artifact_ok = entry.artifact.as_deref().is_none_or(|a| {
+            a.strip_prefix(".artifact-").is_some_and(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+        });
+        if !artifact_ok || !valid_version(&entry.version) {
+            return Err(format!("{}: invalid artifact or version for {name}", paths.lock.display()));
+        }
+    }
     // Environments with no packages are left alone (and keep their generations).
     let used: Vec<&str> = envs.keys().map(String::as_str).filter(|e| env_pkgs.values().any(|p| p.kind().0 == *e)).collect();
+    if dry_run || matches!(cmd, Some("doctor" | "why" | "list" | "info")) {
+        let contexts = env_names.iter().map(|name| context(name, paths.store.join(".grabbit-run"))).collect::<Res<Vec<_>>>()?;
+        return match cmd {
+            Some("doctor") => doctor::run(&paths, &plain, &contexts, &lock),
+            Some("why") => why::run(&paths, &plain, &contexts, &lock, &args[1]),
+            Some("list") => list::list(&plain, &contexts, &env_pkgs, &lock),
+            Some("info") => list::info(&paths, &plain, &contexts, &env_pkgs, &lock, &args[1]),
+            _ => {
+                let mut environment_changes = Vec::new();
+                let mut exports = Vec::new();
+                let mut blocked = Vec::new();
+                for env in &contexts {
+                    let bin = if used.contains(&env.name.as_str()) {
+                        match env.preview_sync() {
+                            Ok((lines, bin)) => {
+                                environment_changes.extend(lines.into_iter().map(|line| format!("env {}: {line}", env.name)));
+                                bin
+                            }
+                            Err(error) => {
+                                blocked.push(format!("env {}: {error}", env.name));
+                                None
+                            }
+                        }
+                    } else {
+                        Some(env.bin_dir())
+                    };
+                    exports.push((env, bin));
+                }
+                let changes = preview::packages(&paths, &plain, &lock, &exports)?;
+                if changes.is_empty() && environment_changes.is_empty() && blocked.is_empty() {
+                    println!("Nothing to do");
+                } else {
+                    for line in changes.into_iter().chain(environment_changes) {
+                        println!("{line}");
+                    }
+                }
+                if blocked.is_empty() { Ok(()) } else { Err(blocked.join("\n")) }
+            }
+        };
+    }
     let mut failed = Vec::new();
     match cmd {
         Some("sync") => {
@@ -285,14 +451,25 @@ fn cli() -> Res<()> {
         }
         _ => {
             let r = env_cmd(&args[1..], &ctx, &envs);
-            refresh_profile(&paths, &env_names, &ctx)?;
+            if r.is_ok() {
+                refresh_profile_after_commit(&paths, &env_names, &ctx);
+            }
             return r;
         }
     }
-    refresh_profile(&paths, &env_names, &ctx)?;
+    refresh_profile_after_commit(&paths, &env_names, &ctx);
     match failed.is_empty() {
         true => Ok(()),
         false => Err(failed.join("\ngrabbit: ")),
+    }
+}
+
+fn refresh_profile_after_commit<'a, F>(paths: &Paths, envs: &[&str], ctx: &F)
+where
+    F: Fn(&str) -> Res<env_pkg::Ctx<'a>>,
+{
+    if let Err(e) = refresh_profile(paths, envs, ctx) {
+        eprintln!("{} could not refresh profile: {e}", ui::yellow("warning:"));
     }
 }
 
@@ -341,18 +518,17 @@ where
         }
     }
     let new = paths.store.join("bin.new");
-    let old = paths.store.join("bin.old");
     let _ = fs::remove_dir_all(&new);
     fs::create_dir_all(&new).map_err(|e| format!("{}: {e}", new.display()))?;
     for (n, (t, _)) in &want {
         symlink(t, new.join(n)).map_err(|e| format!("{n}: {e}"))?;
     }
-    let _ = fs::remove_dir_all(&old);
     if paths.bin.is_dir() {
-        fs::rename(&paths.bin, &old).map_err(|e| e.to_string())?;
+        env_pkg::exchange_paths(&new, &paths.bin).map_err(|e| e.to_string())?;
+        let _ = fs::remove_dir_all(&new);
+    } else {
+        fs::rename(&new, &paths.bin).map_err(|e| e.to_string())?;
     }
-    fs::rename(&new, &paths.bin).map_err(|e| e.to_string())?;
-    let _ = fs::remove_dir_all(&old);
     Ok(())
 }
 
@@ -383,33 +559,87 @@ fn pkgs_listed(pkgs: &[&Pkg]) -> std::collections::BTreeSet<String> {
 }
 
 /// `grabbit add lib:NAME`: into the shared venv's libs list, then sync (which re-resolves it).
-fn add_lib(paths: &Paths, name: &str, pkgs: &[&Pkg]) -> Res<()> {
+fn add_lib(paths: &Paths, name: &str, pkgs: &[&Pkg], guard: Option<fs::File>) -> Res<()> {
     let usage = "grabbit add lib:<NAME>";
     if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c)) {
         return Err(help::usage_error(&format!("'{name}' is not a Python package name"), usage));
     }
-    let libs = || pkgs.iter().flat_map(|p| p.libs.iter().flatten()).map(|l| search::py_norm(l)).collect::<Vec<_>>();
-    let before = libs();
-    if before.contains(&search::py_norm(name)) {
+    let normalized = search::py_norm(name);
+    if pkgs.iter().flat_map(|p| p.libs.iter().flatten()).any(|l| search::py_norm(l) == normalized) {
         return Err(format!("{name} is already in the libs list"));
     }
     let text = fs::read_to_string(&paths.config).map_err(|e| format!("{}: {e}", paths.config.display()))?;
     let new = search::add_lib_to_yaml(&text, name)?;
+    save_added(paths, name, &new, guard, |p| {
+        p.values().flat_map(|p| p.libs.iter().flatten()).any(|lib| search::py_norm(lib) == normalized)
+    })
+}
+
+fn save_added(paths: &Paths, name: &str, text: &str, guard: Option<fs::File>, check: impl FnOnce(&BTreeMap<String, Pkg>) -> bool) -> Res<()> {
+    save_edit(paths, (&format!("added {name} to"), &format!("adding {name} didn't land in packages.yaml")), text, guard, check)
+}
+
+/// Check the edited packages.yaml (it loads, and `check` holds), rename it over the file,
+/// then run sync. `said`: what was done, and the error when the check fails.
+fn save_edit(paths: &Paths, said: (&str, &str), text: &str, guard: Option<fs::File>, check: impl FnOnce(&BTreeMap<String, Pkg>) -> bool) -> Res<()> {
     let tmp = paths.config.with_extension("yaml.new");
-    fs::write(&tmp, &new).map_err(|e| e.to_string())?;
-    let check = load_manifest(&tmp).and_then(|(p, _)| {
-        let n = p.values().flat_map(|p| p.libs.iter().flatten()).count();
-        if n == before.len() + 1 { Ok(()) } else { Err(format!("adding {name} didn't land in the libs list; packages.yaml left as it was")) }
+    fs::write(&tmp, text).map_err(|e| e.to_string())?;
+    let check = load_manifest(&tmp).and_then(|(p, _)| match check(&p) {
+        true => Ok(()),
+        false => Err(said.1.to_string()),
     });
     if let Err(e) = check {
         let _ = fs::remove_file(&tmp);
         return Err(e);
     }
     fs::rename(&tmp, &paths.config).map_err(|e| e.to_string())?;
-    eprintln!("{}", ui::step(format!("added {name} to the pypi libs list in {}", paths.config.display())));
+    eprintln!("{}", ui::step(format!("{} {}", said.0, paths.config.display())));
+    drop(guard); // The child acquires the store lock and reads the committed manifest.
     let me = env::current_exe().map_err(|e| e.to_string())?;
     let ok = Command::new(me).arg("sync").status().is_ok_and(|s| s.success());
-    if ok { Ok(()) } else { Err("sync failed; the lib stays in packages.yaml".into()) }
+    if ok { Ok(()) } else { Err("sync failed; the edit stays in packages.yaml".into()) }
+}
+
+/// `grabbit remove SOURCE:NAME` (or the packages.yaml key, or `lib:NAME`): out of
+/// packages.yaml, keeping its comments, then sync (which uninstalls it).
+fn remove(paths: &Paths, spec: &str, plain: &BTreeMap<String, Pkg>, env_pkgs: &BTreeMap<String, Pkg>, guard: Option<fs::File>) -> Res<()> {
+    let text = fs::read_to_string(&paths.config).map_err(|e| format!("{}: {e}", paths.config.display()))?;
+    if let Some(lib) = spec.strip_prefix("lib:") {
+        let new = search::remove_lib_from_yaml(&text, lib)?;
+        let norm = search::py_norm(lib);
+        let msg = format!("removed {lib} from the libs list in");
+        let fail = format!("removing {lib} didn't take in packages.yaml");
+        return save_edit(paths, (&msg, &fail), &new, guard, |p| {
+            !p.values().flat_map(|p| p.libs.iter().flatten()).any(|l| search::py_norm(l) == norm)
+        });
+    }
+    let q = spec.to_lowercase();
+    let hits: Vec<(&String, &Pkg, bool)> = plain
+        .iter()
+        .map(|(n, p)| (n, p, false))
+        .chain(env_pkgs.iter().map(|(n, p)| (n, p, true)))
+        .filter(|(n, p, env)| {
+            let key = if *env { n.split_once('/').map_or(n.as_str(), |(_, k)| k) } else { n.as_str() };
+            p.src.to_lowercase() == q || n.as_str() == spec || key == spec || spec.split_once(':').is_some_and(|(s, k)| p.kind().0 == s && key == k)
+        })
+        .collect();
+    let (name, pkg, is_env) = match hits[..] {
+        [one] => one,
+        [] => return Err(format!("{spec} is not in packages.yaml (grabbit list shows what is)")),
+        _ => return Err(format!("{spec} names several entries: {}; give SOURCE:NAME", hits.iter().map(|(n, _, _)| n.as_str()).collect::<Vec<_>>().join(", "))),
+    };
+    let section = pkg.kind().0;
+    let key = if is_env { name.split_once('/').map_or(name.as_str(), |(_, k)| k) } else { name.as_str() };
+    let new = search::remove_from_yaml(&text, section, key, is_env).map_err(|e| {
+        match is_env && env_pkg::MODULES.iter().any(|m| m.packages.contains(&key)) {
+            true => format!("{key} comes from a module, not your packages.yaml; module: none in {section}: drops the module's packages"),
+            false => e,
+        }
+    })?;
+    let count = plain.len() + env_pkgs.len();
+    let msg = format!("removed {name} from");
+    let fail = format!("removing {name} didn't take in packages.yaml (does a module list it too?)");
+    save_edit(paths, (&msg, &fail), &new, guard, |p| !p.contains_key(name) && p.len() + 1 == count)
 }
 
 fn help_or_version(args: &[String]) -> Option<i32> {
@@ -507,7 +737,37 @@ where
 }
 
 /// Sections that name a source; any other top-level section is an environment.
-const SOURCES: &[&str] = &["github", "appimage", "flathub", "npm", "pypi", "cargo", "feed"];
+const SOURCES: &[&str] = &["github", "gitlab", "codeberg", "forgejo", "appimage", "flathub", "npm", "pypi", "cargo", "go", "gem", "feed"];
+
+/// Sources that publish releases with downloadable assets.
+const FORGES: &[&str] = &["github", "gitlab", "codeberg", "forgejo"];
+
+/// The id a source section accepts. Ids reach URLs and argument lists, never a shell.
+fn source_id_ok(section: &str, id: &str) -> Result<(), String> {
+    let chars = |extra: &str| id.chars().all(|c| c.is_ascii_alphanumeric() || c == '/' || extra.contains(c));
+    let parts: Vec<&str> = id.split('/').collect();
+    let clean = !id.starts_with(['-', '.']) && parts.iter().all(|p| !p.is_empty() && !matches!(*p, "." | ".."));
+    let host = |p: &str| p.contains('.');
+    let ok = clean && match section {
+        "github" | "codeberg" | "appimage" => parts.len() == 2 && chars("._-"),
+        // group/.../project on gitlab.com. Group names may have dots, so a first part is never
+        // read as another host (a release from a domain you didn't name would go on PATH)
+        "gitlab" => parts.len() >= 2 && chars("._-"),
+        "forgejo" => parts.len() == 3 && host(parts[0]) && chars("._-"),
+        // a package path in a module (golang.org/x/tools/cmd/goimports)
+        "go" => parts.len() >= 2 && host(parts[0]) && chars("._~-"),
+        "gem" => parts.len() == 1 && chars("._-"),
+        _ => return Ok(()),
+    };
+    match (ok, section) {
+        (true, _) => Ok(()),
+        (_, "gitlab") => Err(format!("{id:?} is not GROUP/PROJECT (gitlab.com)")),
+        (_, "forgejo") => Err(format!("{id:?} is not HOST/OWNER/REPO")),
+        (_, "go") => Err(format!("{id:?} is not a Go package path (like golang.org/x/tools/cmd/goimports)")),
+        (_, "gem") => Err(format!("{id:?} is not a gem name")),
+        _ => Err(format!("{id:?} is not OWNER/REPO")),
+    }
+}
 
 fn load_manifest(path: &Path) -> Res<(BTreeMap<String, Pkg>, BTreeMap<String, env_pkg::Env>)> {
     use serde_norway::Value;
@@ -522,6 +782,13 @@ fn load_manifest(path: &Path) -> Res<(BTreeMap<String, Pkg>, BTreeMap<String, en
     };
     let mut pkgs = BTreeMap::new();
     let mut envs = BTreeMap::new();
+    let mut destinations = BTreeMap::new();
+    let mut raw = raw;
+    // `defaults:` settings every environment gets unless it writes them (before its module's)
+    let defaults = section_map("defaults", raw.remove("defaults").unwrap_or(Value::Null))?;
+    if let Some(k) = defaults.keys().find(|k| ["packages", "module"].contains(&k.as_str())) {
+        return Err(file(format!("defaults: {k} belongs in an environment section")));
+    }
     for (section, body) in raw {
         let mut entries = section_map(&section, body)?;
         if SOURCES.contains(&section.as_str()) {
@@ -540,21 +807,31 @@ fn load_manifest(path: &Path) -> Res<(BTreeMap<String, Pkg>, BTreeMap<String, en
                 if p.libs.is_some() && section != "pypi" {
                     return Err(at("libs is only for pypi entries"));
                 }
-                if p.asset.is_some() && section != "github" && section != "appimage" {
-                    return Err(at("asset is only for github and appimage entries"));
+                let forge = FORGES.contains(&section.as_str());
+                if p.asset.is_some() && !forge && !["appimage", "feed"].contains(&section.as_str()) {
+                    return Err(at("asset is only for github, gitlab, codeberg, forgejo, appimage and feed entries"));
                 }
-                if p.build.is_some() && section != "github" {
-                    return Err(at("build is only for github entries"));
+                if p.build.is_some() && !forge {
+                    return Err(at("build is only for github, gitlab, codeberg and forgejo entries"));
                 }
-                if p.dest.is_some() && section != "github" && section != "feed" {
-                    return Err(at("dest is only for github and feed entries"));
+                if p.dest.is_some() && !forge && section != "feed" {
+                    return Err(at("dest is only for github, gitlab, codeberg, forgejo and feed entries"));
+                }
+                if matches!(p.hold, Some(Hold::Prefix(_))) && (["feed", "flathub"].contains(&section.as_str()) || p.libs.is_some()) {
+                    return Err(at("a version prefix hold is not for feed, flathub or libs entries (hold: true keeps the locked version)"));
                 }
                 if let Some(d) = &p.dest {
-                    expand_dest(d).map_err(|e| at(&e))?;
+                    let dest = expand_dest(d).map_err(|e| at(&e))?;
+                    if let Some(other) = destinations.insert(dest_key(&dest), name.clone()) {
+                        return Err(at(&format!("{} is also the destination of {other}", dest.display())));
+                    }
                 }
                 if section == "feed" {
                     if !p.src.starts_with("https://") {
                         return Err(at("a feed needs src: https://..."));
+                    }
+                    if p.asset.is_some() && p.version.is_none() {
+                        return Err(at("a feed with asset needs version (a JSON pointer, like /tag_name)"));
                     }
                 } else {
                     if p.version.is_some() || p.url.is_some() || p.hash.is_some() {
@@ -567,6 +844,7 @@ fn load_manifest(path: &Path) -> Res<(BTreeMap<String, Pkg>, BTreeMap<String, en
                     if section == "flathub" && !flathub_id_ok(&id) {
                         return Err(at(&format!("{id:?} is not a Flathub app id (like com.usebottles.bottles)")));
                     }
+                    source_id_ok(&section, &id).map_err(|e| at(&e))?;
                     p.src = format!("{section}:{id}");
                 }
                 if name.starts_with('.') || name.contains('/') || ["bin", "bin.new", "bin.old"].contains(&name.as_str()) {
@@ -594,7 +872,10 @@ fn load_manifest(path: &Path) -> Res<(BTreeMap<String, Pkg>, BTreeMap<String, en
             })?),
             Some(_) => return Err(at("module: a module name, or none")),
         };
-        // the module's defaults fill in whatever the section doesn't say
+        for (k, v) in &defaults {
+            entries.entry(k.clone()).or_insert_with(|| v.clone());
+        }
+        // the module's defaults fill in whatever the section and defaults: don't say
         if let Some(m) = module {
             let defaults: BTreeMap<String, Value> = serde_norway::from_str(m.settings).map_err(|e| at(&format!("module {}: {e}", m.name)))?;
             for (k, v) in defaults {
@@ -614,7 +895,7 @@ fn load_manifest(path: &Path) -> Res<(BTreeMap<String, Pkg>, BTreeMap<String, en
                 m @ Value::Mapping(_) => serde_norway::from_value::<Pkg>(m).map_err(|e| at(&e.to_string()))?,
                 _ => return Err(at(&format!("use `{pkg}:` or `{pkg}: {{ testcmd: ..., bin: [...] }}`"))),
             };
-            if !p.src.is_empty() || p.libs.is_some() || p.dest.is_some() || p.asset.is_some() || p.version.is_some() || p.url.is_some() || p.hash.is_some() || p.build.is_some() {
+            if !p.src.is_empty() || p.libs.is_some() || p.dest.is_some() || p.asset.is_some() || p.version.is_some() || p.url.is_some() || p.hash.is_some() || p.build.is_some() || p.hold.is_some() {
                 return Err(at("an environment package takes bin and testcmd only"));
             }
             pkgs.insert(format!("{section}/{pkg}"), Pkg { src: format!("{section}:{pkg}"), ..p });
@@ -654,25 +935,27 @@ fn sync(paths: &Paths, pkgs: &BTreeMap<String, Pkg>, lock: &mut BTreeMap<String,
                     failed.push(name.as_str());
                     // keep whatever the old version still links
                     if let Some(l) = lock.get(name.as_str()) {
-                        let bins = bins(name, pkg, &paths.dir(name, &l.version)).unwrap_or_default();
-                        linked.extend(bins.into_iter().map(|(b, _)| b));
+                        let old = paths.installed_dir(name, l);
+                        linked.extend(read_dir(&paths.bin).into_iter()
+                            .filter(|link| fs::read_link(link).is_ok_and(|target| target.starts_with(&old)))
+                            .filter_map(|link| Some(link.file_name()?.to_str()?.to_string())));
                     }
                 }
             }
-            save_lock(paths, lock)?;
         }
         out.finish();
     }
     for c in clashes {
         eprintln!("{} {c}", ui::yellow("warning:"));
     }
-    for (_, l) in lock.iter().filter(|(name, _)| !pkgs.contains_key(*name)) {
-        if let Some(d) = &l.dest {
-            unlink_dest(paths, Path::new(d));
-        }
-    }
+    let removed: Vec<_> = lock.iter().filter(|(name, _)| !pkgs.contains_key(*name))
+        .filter_map(|(name, l)| Some((PathBuf::from(l.dest.as_ref()?), paths.installed_dir(name, l))))
+        .collect();
     lock.retain(|name, _| pkgs.contains_key(name));
     save_lock(paths, lock)?;
+    for (dest, dir) in removed {
+        unlink_dest(&dest, &dir);
+    }
     prune(paths, pkgs, lock, &linked, envs);
     match failed.is_empty() {
         true => Ok(()),
@@ -685,68 +968,131 @@ fn sync(paths: &Paths, pkgs: &BTreeMap<String, Pkg>, lock: &mut BTreeMap<String,
 /// so a failed update leaves the old version installed and linked.
 fn sync_one(paths: &Paths, name: &str, pkg: &Pkg, lock: &mut BTreeMap<String, Lock>, refresh: bool, out: &mut ui::Group) -> Res<Vec<String>> {
     let old = lock.get(name);
-    // a libs venv's version starts with its list's hash: an edited list re-resolves
-    let edited = libs_hash(pkg)?.is_some_and(|h| old.is_some_and(|o| !o.version.starts_with(&h)));
-    // a flathub entry pointed at another app id: its lock's commit is the old app's
-    let edited = edited || matches!((pkg.kind(), old), (("flathub", id), Some(o)) if o.url.as_deref() != Some(id));
+    let spec = install_spec(pkg)?;
+    let spec_changed = old.is_some_and(|o| o.spec.as_ref().is_some_and(|s| s != &spec));
+    // hold: true keeps what is locked; a prefix hold re-resolves a lock outside it
+    let held = refresh && pkg.hold == Some(Hold::Keep) && old.is_some();
+    let refresh = refresh && !held;
+    let outside_hold = |o: &Lock| matches!(&pkg.hold, Some(Hold::Prefix(p)) if !hold_matches(p, &o.version));
     let mut want = match old {
-        Some(o) if !refresh && !edited => o.clone(),
+        Some(o) if !refresh && !spec_changed && !outside_hold(o) && !legacy_inputs_changed(pkg, o)? => o.clone(),
         _ => match (resolve(pkg)?, old) {
-            (new, Some(o)) if new.version == o.version => o.clone(),
+            (new, Some(o)) if !spec_changed && new.version == o.version && new.url == o.url => o.clone(),
             (new, _) => new,
         },
     };
     let v = &want.version;
-    if v.is_empty() || v == "." || v == ".." || v.len() > 100 || v.contains(char::is_whitespace) {
+    if !valid_version(v) {
         return Err(format!("refusing odd version {v:?}"));
     }
-    let dir = paths.dir(name, v);
+    let same_path = old.is_some_and(|o| paths.dir(name, &o.version) == paths.dir(name, v));
+    let replacement = same_path && old.is_some_and(|o| spec_changed || o.url != want.url || o.version != *v);
+    if replacement {
+        let identity = serde_json::to_string(&(&spec, v, &want.url)).map_err(|e| e.to_string())?;
+        want.artifact = Some(format!(".artifact-{}", sha256(&identity)?));
+    }
+    want.spec = Some(spec);
+    let dir = paths.installed_dir(name, &want);
     let (change, changed) = match old.map(|o| o.version.as_str()) {
         None => (ui::Change::New(v), true),
         Some(o) if o != v => (ui::Change::Up(o, v), true),
+        Some(_) if replacement => (ui::Change::New(v), true),
+        Some(_) if held => (ui::Change::Held(v), true),
         Some(_) => (ui::Change::Same(v), false),
     };
     // Printed before the download, so a slow one shows what it is waiting on.
     out.line(ui::pkg_line(name, out.width, change), changed);
     // a Flathub app lives in flatpak's installation, so it's re-pinned every sync (a hand
     // `flatpak update` or uninstall is undone)
-    if !dir.join(OK_MARK).exists() || pkg.kind().0 == "flathub" {
+    if !dir.join(OK_MARK).exists() || replacement {
         install(pkg, &mut want, &dir)?;
     }
     let bins = bins(name, pkg, &dir)?;
-    link(paths, &bins)?;
-    if dir.join(APPIMAGE_RUN).exists() {
-        export_appimage_desktop(paths, name, &dir)?;
+    let previous_dir = old.map(|o| paths.installed_dir(name, o));
+    let destination = pkg.dest.as_deref().map(expand_dest).transpose()?;
+    let mut links = LinkChanges::default();
+    if let Some(d) = &destination {
+        link_dest(d, &dir, previous_dir.as_deref(), &mut links)?;
     }
-    if let Ok(id) = fs::read_to_string(dir.join(FLATPAK_ID)) {
-        export_flatpak_desktop(paths, name, &id)?;
+    link(paths, &bins, &mut links)?;
+    let mut flatpak = match pkg.kind() {
+        ("flathub", id) => Some(FlatpakChange::pin(id, want.hash.as_deref().ok_or("lock entry has no commit")?)?),
+        _ => None,
+    };
+    want.dest = destination.map(|d| d.display().to_string());
+    let previous = lock.insert(name.to_string(), want);
+    if let Err(e) = save_lock(paths, lock) {
+        match previous {
+            Some(old) => { lock.insert(name.to_string(), old); }
+            None => { lock.remove(name); }
+        }
+        return Err(e);
     }
-    if let Some(d) = &pkg.dest {
-        let d = expand_dest(d)?;
-        link_dest(paths, &d, &dir)?;
-        want.dest = Some(d.display().to_string());
+    links.commit();
+    if let Some(change) = &mut flatpak {
+        change.changed = false;
+    }
+    if let (Some(dir), Some(old)) = (previous_dir, previous.and_then(|o| o.dest)) {
+        let old = Path::new(&old);
+        let current = lock[name].dest.as_deref().map(|d| dest_key(Path::new(d)));
+        if current.as_ref() != Some(&dest_key(old)) {
+            unlink_dest(old, &dir);
+        }
+    }
+    let desktop = if dir.join(APPIMAGE_RUN).exists() {
+        match bins.iter().find(|(_, target)| *target == dir.join(APPIMAGE_RUN)) {
+            Some((cmd, _)) => export_appimage_desktop(paths, name, cmd, &dir),
+            None => Ok(()),
+        }
+    } else if let Ok(id) = fs::read_to_string(dir.join(FLATPAK_ID)) {
+        export_flatpak_desktop(paths, name, &id)
     } else {
-        want.dest = None;
+        Ok(())
+    };
+    if let Err(e) = desktop {
+        eprintln!("{} {name}: menu entry not updated: {e}", ui::yellow("warning:"));
     }
-    if let Some(old) = old.and_then(|o| o.dest.as_deref()).filter(|o| Some(*o) != want.dest.as_deref()) {
-        unlink_dest(paths, Path::new(old)); // dest moved or dropped
-    }
-    lock.insert(name.to_string(), want);
     Ok(bins.into_iter().map(|(b, _)| b).collect())
+}
+
+fn valid_version(v: &str) -> bool {
+    !matches!(v, "" | "." | "..") && v.len() <= 100 && !v.contains(char::is_whitespace)
+}
+
+fn install_spec(pkg: &Pkg) -> Res<String> {
+    let inputs = serde_json::to_string(&(&pkg.src, &pkg.asset, &pkg.version, &pkg.url, &pkg.hash, &pkg.build, &pkg.libs)).map_err(|e| e.to_string())?;
+    sha256(&inputs)
+}
+
+/// Install-input changes detectable from the version or URL, even without a spec hash.
+fn legacy_inputs_changed(pkg: &Pkg, old: &Lock) -> Res<bool> {
+    if old.spec.is_some() {
+        return Ok(false);
+    }
+    let libs = libs_hash(pkg)?.is_some_and(|h| !old.version.starts_with(&h));
+    let flathub = matches!(pkg.kind(), ("flathub", id) if old.url.as_deref() != Some(id));
+    let asset = pkg.build.is_none() && pkg.asset.as_ref().is_some_and(|a| !old.url.as_deref().is_some_and(|u| u.ends_with(a.as_str())));
+    Ok(libs || flathub || asset)
 }
 
 fn check(pkgs: &BTreeMap<String, Pkg>, lock: &BTreeMap<String, Lock>, notify: bool, env_news: Vec<String>) -> Res<()> {
     let env_count = env_news.len();
     let mut updates = env_news;
+    let width = pkgs.keys().map(|n| n.chars().count()).max().unwrap_or(0);
     for (name, pkg) in pkgs {
         match resolve(pkg) {
             Ok(new) => {
                 let cur = lock.get(name).map_or("not installed", |l| l.version.as_str());
-                if cur != new.version {
-                    updates.push(format!("{name}: {cur} -> {}", new.version));
-                    let width = pkgs.keys().map(|n| n.chars().count()).max().unwrap_or(0);
-                    println!("{}", ui::pkg_line(name, width, ui::Change::Up(cur, &new.version)));
+                if cur == new.version {
+                    continue;
                 }
+                // shown, but not an update: grabbit update leaves it alone
+                if pkg.hold == Some(Hold::Keep) && lock.contains_key(name) {
+                    println!("{}", ui::pkg_line(name, width, ui::Change::Held(&format!("{cur}, newest {}", new.version))));
+                    continue;
+                }
+                updates.push(format!("{name}: {cur} -> {}", new.version));
+                println!("{}", ui::pkg_line(name, width, ui::Change::Up(cur, &new.version)));
             }
             Err(e) => eprintln!("{}", ui::pkg_line(name, 0, ui::Change::Failed(&e))),
         }
@@ -768,19 +1114,30 @@ fn check(pkgs: &BTreeMap<String, Pkg>, lock: &BTreeMap<String, Lock>, notify: bo
 
 /// Ask upstream for its newest version.
 fn resolve(p: &Pkg) -> Res<Lock> {
-    let lock = |version, url, hash| Ok(Lock { version, url, hash, pins: None, dest: None });
+    let lock = |version, url, hash| Ok(Lock { version, spec: None, artifact: None, url, hash, pins: None, dest: None });
     if let (Some(libs), Some(h)) = (&p.libs, libs_hash(p)?) {
         let pins = resolve_libs(libs)?;
         let version = format!("{h}-{}", &sha256(&pins.join("\n"))?[..8]);
-        return Ok(Lock { version, url: None, hash: None, pins: Some(pins), dest: None });
+        return Ok(Lock { version, spec: None, artifact: None, url: None, hash: None, pins: Some(pins), dest: None });
     }
+    let prefix = match &p.hold {
+        Some(Hold::Prefix(x)) => Some(x.as_str()),
+        _ => None,
+    };
+    let pick = |versions: Vec<String>, what: &str| -> Res<String> {
+        let x = prefix.unwrap_or_default();
+        newest_held(x, versions.iter().map(String::as_str)).map(String::from).ok_or(format!("no {what} version matches hold \"{x}\""))
+    };
     match p.kind() {
         // appimage: a GitHub release's AppImage
-        (kind @ ("github" | "appimage"), repo) => {
-            let rel = json(&format!("https://api.github.com/repos/{repo}/releases/latest"))?;
+        (kind, repo) if FORGES.contains(&kind) || kind == "appimage" => {
+            let rel = release(kind, repo, prefix)?;
             let tag = text(&rel["tag_name"], "release tag")?;
             if p.build.is_some() {
-                let url = format!("https://github.com/{repo}/archive/refs/tags/{tag}.tar.gz");
+                let url = match kind {
+                    "github" => format!("https://github.com/{repo}/archive/refs/tags/{tag}.tar.gz"),
+                    _ => text(&rel["tarball_url"], "source tarball")?,
+                };
                 return lock(tag, Some(url), None);
             }
             let assets = rel["assets"].as_array().map_or(&[][..], Vec::as_slice);
@@ -805,19 +1162,72 @@ fn resolve(p: &Pkg) -> Res<Lock> {
             };
             lock(version, Some(id.to_string()), Some(commit))
         }
+        ("npm", name) if prefix.is_some() => {
+            let v = json(&format!("https://registry.npmjs.org/{name}"))?;
+            lock(pick(v["versions"].as_object().map(|m| m.keys().cloned().collect()).unwrap_or_default(), "npm")?, None, None)
+        }
         ("npm", name) => {
             let v = json(&format!("https://registry.npmjs.org/{name}/latest"))?;
             lock(text(&v["version"], "npm version")?, None, None)
         }
         ("pypi", name) => {
             let v = json(&format!("https://pypi.org/pypi/{name}/json"))?;
-            lock(text(&v["info"]["version"], "pypi version")?, None, None)
+            match prefix {
+                // a version with files, not all of them yanked
+                Some(_) => {
+                    let ok = |f: &Value| f.as_array().is_some_and(|f| f.iter().any(|x| x["yanked"] != true));
+                    lock(pick(v["releases"].as_object().map(|m| m.iter().filter(|(_, f)| ok(f)).map(|(k, _)| k.clone()).collect()).unwrap_or_default(), "pypi")?, None, None)
+                }
+                None => lock(text(&v["info"]["version"], "pypi version")?, None, None),
+            }
         }
         ("cargo", name) => {
             let v = json(&format!("https://crates.io/api/v1/crates/{name}"))?;
+            if prefix.is_some() {
+                let all = v["versions"].as_array().into_iter().flatten().filter(|x| x["yanked"] != true).filter_map(|x| x["num"].as_str().map(String::from)).collect();
+                return lock(pick(all, "crate")?, None, None);
+            }
             let c = &v["crate"];
             let version = text(&c["max_stable_version"], "crate version").or_else(|_| text(&c["max_version"], "crate version"))?;
             lock(version, None, None)
+        }
+        // the module that holds the package: the longest prefix of its path the proxy knows
+        // the module that holds the package: the longest prefix of its path the go tool finds,
+        // through your GOPROXY / GOPRIVATE like the install
+        ("go", path) => {
+            let gocache = Paths::new()?.store.join(".go");
+            let mut module = path;
+            let query = |args: &[&str]| -> Res<Option<Value>> {
+                let out = go_cmd(&gocache)?.args(["list", "-m", "-json"]).args(args).stdin(Stdio::null()).output().map_err(|e| format!("go: {e}"))?;
+                let err = String::from_utf8_lossy(&out.stderr);
+                match out.status.success() && err.trim().is_empty() {
+                    true => serde_json::from_slice(&out.stdout).map(Some).map_err(|e| format!("go list: {e}")),
+                    // not a module: try the parent path; anything else (network) is an error
+                    false if err.contains("no matching versions") || err.contains("not found") => Ok(None),
+                    false => Err(err.trim().to_string()),
+                }
+            };
+            let latest = loop {
+                if let Some(v) = query(&[&format!("{module}@latest")])? {
+                    break v;
+                }
+                module = module.rsplit_once('/').map(|(m, _)| m).filter(|m| m.contains('/')).ok_or(format!("no Go module holds {path}"))?;
+            };
+            match prefix {
+                Some(_) => {
+                    let v = query(&["-versions", module])?.unwrap_or_default();
+                    lock(pick(v["Versions"].as_array().into_iter().flatten().filter_map(|x| x.as_str().map(String::from)).collect(), "go")?, None, None)
+                }
+                None => lock(text(&latest["Version"], "go version")?, None, None),
+            }
+        }
+        ("gem", name) if prefix.is_some() => {
+            let v = json(&format!("https://rubygems.org/api/v1/versions/{name}.json"))?;
+            lock(pick(v.as_array().into_iter().flatten().filter_map(|x| x["number"].as_str().map(String::from)).collect(), "gem")?, None, None)
+        }
+        ("gem", name) => {
+            let v = json(&format!("https://rubygems.org/api/v1/gems/{name}.json"))?;
+            lock(text(&v["version"], "gem version")?, None, None)
         }
         ("feed", url) => {
             let body = curl(url)?;
@@ -830,7 +1240,13 @@ fn resolve(p: &Pkg) -> Res<Lock> {
                 Some(ptr) => field(ptr)?,
                 None => body.trim().to_string(),
             };
-            let url = match p.url.as_deref().ok_or("feed source needs `url`")? {
+            // asset: a GitHub-style release's file by name, so a reordered assets list can't move it
+            if let Some(want) = &p.asset {
+                let assets = doc.as_ref().and_then(|d| d["assets"].as_array()).ok_or(format!("{url} has no assets list for `asset`"))?;
+                let a = assets.iter().find(|a| a["name"].as_str().is_some_and(|n| n.ends_with(want.as_str()))).ok_or(format!("{version} has no asset ending in {want}"))?;
+                return lock(version, Some(text(&a["browser_download_url"], "asset url")?), a["digest"].as_str().map(String::from));
+            }
+            let url = match p.url.as_deref().ok_or("feed source needs `url` or `asset`")? {
                 ptr if ptr.starts_with('/') => field(ptr)?,
                 template => template.replace("{version}", &version),
             };
@@ -842,8 +1258,67 @@ fn resolve(p: &Pkg) -> Res<Lock> {
             };
             lock(version, Some(url), hash)
         }
-        _ => Err(format!("unknown src {:?}; use github:, appimage:, flathub:, npm:, pypi:, cargo: or an https:// feed", p.src)),
+        _ => Err(format!("unknown src {:?}; use a {} section or an https:// feed", p.src, SOURCES.join(", "))),
     }
+}
+
+/// A forge release in GitHub's shape (`tag_name`, `assets[].name`, `.browser_download_url`,
+/// `.digest`, plus `tarball_url`): the latest, or with a hold prefix the newest it takes.
+fn release(kind: &str, id: &str, prefix: Option<&str>) -> Res<Value> {
+    let newest = |list: Vec<Value>, pre: &str| -> Res<Value> {
+        let x = prefix.unwrap_or_default();
+        let tags: Vec<String> = list.iter().filter(|r| r[pre] != true && r["draft"] != true).filter_map(|r| r["tag_name"].as_str().map(String::from)).collect();
+        let tag = newest_held(x, tags.iter().map(String::as_str)).ok_or(format!("no release of {id} matches hold \"{x}\""))?;
+        Ok(list.into_iter().find(|r| r["tag_name"] == tag).unwrap_or_default())
+    };
+    let array = |v: Res<Value>| v?.as_array().cloned().ok_or(format!("{id}: the releases list is not a list"));
+    match kind {
+        "github" | "appimage" => match prefix {
+            None => json(&format!("https://api.github.com/repos/{id}/releases/latest")),
+            // zq: one page of 100; a prefix older than the last 100 releases is not found
+            Some(_) => newest(array(json(&format!("https://api.github.com/repos/{id}/releases?per_page=100")))?, "prerelease"),
+        },
+        "codeberg" | "forgejo" => {
+            let (host, repo) = match kind {
+                "codeberg" => ("codeberg.org", id),
+                _ => id.split_once('/').ok_or("forgejo needs HOST/OWNER/REPO")?,
+            };
+            match prefix {
+                None => json(&format!("https://{host}/api/v1/repos/{repo}/releases/latest")),
+                Some(_) => newest(array(json(&format!("https://{host}/api/v1/repos/{repo}/releases?limit=50")))?, "prerelease"),
+            }
+        }
+        "gitlab" => {
+            let (host, project) = ("gitlab.com", id);
+            // newest first; GitLab has no draft flag, an upcoming release isn't out yet
+            let list: Vec<Value> = array(json(&format!("https://{host}/api/v4/projects/{}/releases?per_page=100", project.replace('/', "%2F"))))?
+                .into_iter()
+                .map(|r| {
+                    let links = r["assets"]["links"].as_array().cloned().unwrap_or_default();
+                    let assets: Vec<Value> = links.iter().map(|l| serde_json::json!({
+                        "name": l["name"],
+                        "browser_download_url": l["direct_asset_url"].as_str().or(l["url"].as_str()),
+                    })).collect();
+                    let tarball = r["assets"]["sources"].as_array().into_iter().flatten().find(|s| s["format"] == "tar.gz").map(|s| s["url"].clone());
+                    serde_json::json!({ "tag_name": r["tag_name"], "assets": assets, "tarball_url": tarball, "upcoming": r["upcoming_release"] })
+                })
+                .collect();
+            match prefix {
+                None => list.into_iter().find(|r| r["upcoming"] != true).ok_or(format!("{id} has no releases")),
+                Some(_) => newest(list, "upcoming"),
+            }
+        }
+        _ => Err(format!("{kind} has no releases")),
+    }
+}
+
+/// `go` with grabbit's module cache (`<store>/.go`, shared by every go package; prune skips
+/// dot-entries), run outside any module. -modcacherw: deletable like any directory.
+fn go_cmd(cache: &Path) -> Res<Command> {
+    fs::create_dir_all(cache).map_err(|e| format!("{}: {e}", cache.display()))?;
+    let mut c = Command::new("go");
+    c.env("GOPATH", cache).env("GOMODCACHE", cache.join("mod")).env("GOFLAGS", "-modcacherw").env("GO111MODULE", "on").current_dir(cache);
+    Ok(c)
 }
 
 /// Short hash of a libs entry's list, or None for anything else.
@@ -955,7 +1430,7 @@ fn pick_appimage(assets: &[Value]) -> Option<&Value> {
 /// npm/pypi/cargo expose their bin/ dir, and archives link the executable named after the package.
 fn bins(name: &str, p: &Pkg, dir: &Path) -> Res<Vec<(String, PathBuf)>> {
     if let Some(b) = &p.bin {
-        return Ok(b.iter().map(|(cmd, rel)| (cmd.clone(), dir.join(rel))).collect());
+        return Ok(b.iter().map(|(cmd, rel)| (cmd.clone(), glob_path(dir, rel))).collect());
     }
     if p.dest.is_some() {
         return Ok(vec![]); // installed for its dest, not for commands
@@ -975,7 +1450,14 @@ fn bins(name: &str, p: &Pkg, dir: &Path) -> Res<Vec<(String, PathBuf)>> {
         }
         return Ok(out);
     }
-    if matches!(kind, "npm" | "pypi" | "cargo") {
+    if kind == "gem" {
+        let found: Vec<_> = read_dir(&dir.join("shims")).into_iter().filter_map(|f| Some((f.file_name()?.to_str()?.to_string(), f))).collect();
+        return match found.is_empty() {
+            true => Err(format!("gem {pkg} lists no executables; it is a library (set bin: to link one by hand)")),
+            false => Ok(found),
+        };
+    }
+    if matches!(kind, "npm" | "pypi" | "cargo" | "go") {
         // a venv's bin/ also holds every dependency's scripts; keep only the package's own
         let own = (kind == "pypi").then(|| pypi_scripts(pkg, dir));
         let found: Vec<_> = read_dir(&dir.join("bin"))
@@ -999,13 +1481,43 @@ fn bins(name: &str, p: &Pkg, dir: &Path) -> Res<Vec<(String, PathBuf)>> {
     Ok(vec![(name.to_string(), file.clone())])
 }
 
+/// `dir/rel`, where a `*` in a component matches any name (lib/python*/site-packages/...):
+/// the newest match (numbers compare as numbers: python3.14 after python3.9) under which the
+/// rest of the path exists. No match gives the literal path, for the caller's "not found".
+fn glob_path(dir: &Path, rel: &str) -> PathBuf {
+    fn walk(cur: &Path, parts: &[&str]) -> Option<PathBuf> {
+        let Some((part, rest)) = parts.split_first() else {
+            return fs::symlink_metadata(cur).is_ok().then(|| cur.to_path_buf());
+        };
+        let Some((pre, post)) = part.split_once('*') else {
+            return walk(&cur.join(part), rest);
+        };
+        let key = |p: &PathBuf| {
+            let n = p.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            let nums: Vec<u64> = n.split(|c: char| !c.is_ascii_digit()).filter_map(|d| d.parse().ok()).collect();
+            (nums, n)
+        };
+        let mut hits: Vec<PathBuf> = read_dir(cur)
+            .into_iter()
+            .filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.len() >= pre.len() + post.len() && n.starts_with(pre) && n.ends_with(post)))
+            .collect();
+        hits.sort_by_key(key);
+        hits.iter().rev().find_map(|h| walk(h, rest))
+    }
+    let parts: Vec<&str> = rel.split('/').collect();
+    match rel.contains('*') {
+        true => walk(dir, &parts).unwrap_or_else(|| dir.join(rel)),
+        false => dir.join(rel),
+    }
+}
+
 /// Script names a pip package installed into bin/, from its dist-info RECORD.
 fn pypi_scripts(pkg: &str, venv: &Path) -> Vec<String> {
-    let norm = |s: &str| s.to_lowercase().replace(['-', '.'], "_");
+    let package = search::py_norm(pkg);
     let site_dirs = read_dir(&venv.join("lib")).into_iter().map(|py| py.join("site-packages"));
     let dist_info = site_dirs.flat_map(|d| read_dir(&d)).find(|d| {
         let n = d.file_name().unwrap_or_default().to_string_lossy();
-        n.ends_with(".dist-info") && n.split_once('-').is_some_and(|(project, _)| norm(project) == norm(pkg))
+        n.ends_with(".dist-info") && n.split_once('-').is_some_and(|(project, _)| search::py_norm(project) == package)
     });
     let record = dist_info.and_then(|d| fs::read_to_string(d.join("RECORD")).ok()).unwrap_or_default();
     record
@@ -1029,7 +1541,9 @@ fn executables(dir: &Path, out: &mut Vec<PathBuf>) {
 /// Install one locked package into `dir`. Fills in `lock.hash` on first download.
 /// (A flathub lock's `url` is the app id and `hash` its commit.)
 fn install(p: &Pkg, lock: &mut Lock, dir: &Path) -> Res<()> {
-    let _ = fs::remove_dir_all(dir);
+    if p.kind().0 != "flathub" {
+        let _ = fs::remove_dir_all(dir);
+    }
     fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let v = lock.version.clone();
     match p.kind() {
@@ -1058,21 +1572,6 @@ fn install(p: &Pkg, lock: &mut Lock, dir: &Path) -> Res<()> {
             }
         }
         ("flathub", id) => {
-            flathub_remote()?;
-            let commit = lock.hash.clone().ok_or("lock entry has no commit")?;
-            let have = Command::new("flatpak").args(["info", "--user", "--show-commit", id]).output().ok().filter(|o| o.status.success());
-            let have = have.map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
-            if have.is_none() {
-                run(Command::new("flatpak").args(["install", "--user", "-y", "--noninteractive", "flathub", id]))?;
-            }
-            // to the locked commit: an update or a rollback (a no-op when it's already there)
-            if have.as_deref() != Some(commit.as_str()) {
-                let now = run(Command::new("flatpak").args(["info", "--user", "--show-commit", id]))?;
-                if now != commit {
-                    let up = ["update", "--user", "-y", "--noninteractive", &format!("--commit={commit}"), id];
-                    run(Command::new("flatpak").args(up)).map_err(|e| format!("{e} (moving to commit {commit}; Flathub may not keep it)"))?;
-                }
-            }
             fs::write(dir.join(FLATPAK_ID), id).map_err(|e| e.to_string())?;
             let f = dir.join(FLATPAK_RUN);
             let body = format!("#!/bin/sh\nexec flatpak run {id} \"$@\"\n");
@@ -1081,12 +1580,43 @@ fn install(p: &Pkg, lock: &mut Lock, dir: &Path) -> Res<()> {
         ("cargo", name) => {
             run(Command::new("cargo").args(["install", "--locked", "--quiet", "--version", &v, "--root"]).arg(dir).arg(name))?;
         }
+        ("go", path) => {
+            let cache = dir.parent().and_then(Path::parent).ok_or("store dir has no parent")?.join(".go");
+            run(go_cmd(&cache)?.args(["install", &format!("{path}@{v}")]).env("GOBIN", dir.join("bin")))?;
+        }
+        ("gem", name) => {
+            // zq: native extensions are built for today's ruby; after a ruby slot change, delete the store dir and re-sync.
+            let gems = dir.join("gem");
+            run(Command::new("gem")
+                .env_remove("GEM_HOME")
+                .env_remove("GEM_PATH")
+                .args(["install", "--no-document", "--no-user-install", "--install-dir"])
+                .arg(&gems)
+                .arg("--bindir")
+                .arg(dir.join("bin"))
+                // no `--`: gem takes it as the end of the gem names (source_id_ok bars a leading -)
+                .args(["--version", &v, name]))?;
+            // the gem's own commands (its deps' land in bin/ too), through shims: a binstub
+            // finds its gem only with GEM_HOME set, and keeps the system gems on the path
+            let shims = dir.join("shims");
+            fs::create_dir_all(&shims).map_err(|e| e.to_string())?;
+            for exe in gem_executables(name, &v, &gems) {
+                let f = shims.join(&exe);
+                let body = format!("#!/bin/sh\nexport GEM_HOME='{}'\nunset GEM_PATH\nexec '{}' \"$@\"\n", gems.display(), dir.join("bin").join(&exe).display());
+                fs::write(&f, body).and_then(|_| fs::set_permissions(&f, fs::Permissions::from_mode(0o755))).map_err(|e| e.to_string())?;
+            }
+        }
         _ => {
             let url = lock.url.clone().ok_or("lock entry has no url")?;
-            let file_name = url.rsplit('/').next().and_then(|s| s.split('?').next()).unwrap_or("download");
+            let authority = url.strip_prefix("https://").and_then(|u| u.split(['/', '?', '#']).next()).unwrap_or_default();
+            if authority.is_empty() || authority.contains('@') || url.contains(['\\', '\r', '\n', '\t', ' ']) {
+                return Err("download URL must be HTTPS with a host and no embedded credentials".into());
+            }
+            let path = url.split(['?', '#']).next().unwrap_or(&url);
+            let file_name = path.rsplit('/').next().filter(|s| !matches!(*s, "" | "." | "..")).unwrap_or("download");
             let parent = dir.parent().unwrap();
             let file = parent.join(format!(".dl-{file_name}"));
-            run(Command::new("curl").args(["-fL", "--progress-bar", "-A", "grabbit", "-o"]).arg(&file).arg(&url))?;
+            run(Command::new("curl").args(["-q", "-fLg", "--proto", "=https", "--proto-redir", "=https", "--progress-bar", "-A", "grabbit", "-o"]).arg(&file).arg("--url").arg(&url))?;
             let got = verify(&file, lock.hash.as_deref())?;
             lock.hash.get_or_insert(got);
             match &p.build {
@@ -1103,6 +1633,18 @@ fn install(p: &Pkg, lock: &mut Lock, dir: &Path) -> Res<()> {
         }
     }
     fs::write(dir.join(OK_MARK), "").map_err(|e| e.to_string())
+}
+
+/// The commands a gem's own gemspec lists (`s.executables = ["a".freeze, "b".freeze]`).
+fn gem_executables(name: &str, version: &str, gems: &Path) -> Vec<String> {
+    // name-version.gemspec, or name-version-PLATFORM.gemspec for a binary gem
+    let spec = read_dir(&gems.join("specifications")).into_iter().find(|f| {
+        let n = f.file_name().unwrap_or_default().to_string_lossy();
+        n.strip_prefix(&format!("{name}-{version}")).is_some_and(|rest| rest == ".gemspec" || (rest.starts_with('-') && rest.ends_with(".gemspec")))
+    });
+    let text = spec.and_then(|f| fs::read_to_string(f).ok()).unwrap_or_default();
+    let Some(list) = text.lines().find_map(|l| l.trim().strip_prefix("s.executables = [")) else { return vec![] };
+    list.split('"').skip(1).step_by(2).filter(|e| !e.is_empty() && !e.contains(['/', '\'', '\\'])).map(String::from).collect()
 }
 
 /// Check `file` against `expected` ("sha256:<hex>" or "sha512:<hex>").
@@ -1130,6 +1672,59 @@ const FLATPAK_ID: &str = "flatpak-id";
 fn flathub_id_ok(id: &str) -> bool {
     let part = |p: &str| p.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_') && p.chars().all(|c| c.is_ascii_alphanumeric() || "_-".contains(c));
     id.split('.').count() >= 3 && id.split('.').all(part)
+}
+
+struct FlatpakChange<'a> {
+    id: &'a str,
+    previous: Option<String>,
+    changed: bool,
+}
+
+impl<'a> FlatpakChange<'a> {
+    fn pin(id: &'a str, commit: &str) -> Res<Self> {
+        flathub_remote()?;
+        let previous = flatpak_commit(id).ok();
+        let mut change = Self { id, previous, changed: false };
+        let current = if let Some(have) = &change.previous {
+            have.clone()
+        } else {
+            run(Command::new("flatpak").args(["install", "--user", "-y", "--noninteractive", "flathub", id]))?;
+            change.changed = true;
+            flatpak_commit(id)?
+        };
+        if current != commit {
+            change.changed = true;
+            flatpak_update(id, commit)?;
+        }
+        Ok(change)
+    }
+}
+
+impl Drop for FlatpakChange<'_> {
+    fn drop(&mut self) {
+        if !self.changed {
+            return;
+        }
+        let current = flatpak_commit(self.id).ok();
+        let result = match &self.previous {
+            previous if *previous == current => Ok(()),
+            Some(old) => flatpak_update(self.id, old),
+            None => run(Command::new("flatpak").args(["uninstall", "--user", "-y", "--noninteractive", self.id])).map(drop),
+        };
+        if let Err(e) = result {
+            eprintln!("{} restoring Flatpak {}: {e}", ui::yellow("warning:"), self.id);
+        }
+    }
+}
+
+fn flatpak_commit(id: &str) -> Res<String> {
+    run(Command::new("flatpak").args(["info", "--user", "--show-commit", id]))
+}
+
+fn flatpak_update(id: &str, commit: &str) -> Res<()> {
+    run(Command::new("flatpak").args(["update", "--user", "-y", "--noninteractive", &format!("--commit={commit}"), id]))
+        .map(drop)
+        .map_err(|e| format!("{e} (moving to commit {commit}; Flathub may not keep it)"))
 }
 
 /// The user installation's flathub remote, added once.
@@ -1179,30 +1774,79 @@ fn extract(file: &Path, into: &Path, name: &str, strip: bool) -> Res<()> {
 }
 
 /// Point each bin link at its file. Never replaces a file grabbit doesn't own.
-fn link(paths: &Paths, bins: &[(String, PathBuf)]) -> Res<()> {
+fn link(paths: &Paths, bins: &[(String, PathBuf)], links: &mut LinkChanges) -> Res<()> {
     fs::create_dir_all(&paths.bin).map_err(|e| e.to_string())?;
     for (cmd, target) in bins {
-        if cmd.contains('/') {
+        if cmd.contains('/') || matches!(cmd.as_str(), "" | "." | "..") {
             return Err(format!("bad bin name {cmd}"));
         }
         if !target.exists() {
             return Err(format!("{} not found", target.display()));
         }
         let lp = paths.bin.join(cmd);
-        match fs::read_link(&lp) {
+        let previous = match fs::read_link(&lp) {
             Ok(cur) if cur == *target => continue,
-            Ok(cur) if cur.starts_with(&paths.store) => {}
-            Err(_) if fs::symlink_metadata(&lp).is_err() => {}
+            Ok(cur) if cur.starts_with(&paths.store) => Some(cur),
+            Err(_) if fs::symlink_metadata(&lp).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) => None,
             _ => {
                 eprintln!("{} skipping {}: exists and is not managed by grabbit", ui::yellow("warning:"), lp.display());
                 continue;
             }
-        }
-        let tmp = paths.bin.join(format!(".{cmd}.grabbit"));
-        let _ = fs::remove_file(&tmp);
-        symlink(target, &tmp).and_then(|_| fs::rename(&tmp, &lp)).map_err(|e| e.to_string())?;
+        };
+        links.set(lp, target, previous)?;
     }
     Ok(())
+}
+
+#[derive(Default)]
+struct LinkChanges {
+    applied: Vec<(PathBuf, Option<PathBuf>)>,
+}
+
+impl LinkChanges {
+    fn set(&mut self, path: PathBuf, target: &Path, previous: Option<PathBuf>) -> Res<()> {
+        publish_link(target, &path, previous.is_some()).map_err(|e| format!("{}: {e}", path.display()))?;
+        self.applied.push((path, previous));
+        Ok(())
+    }
+
+    fn commit(&mut self) {
+        self.applied.clear();
+    }
+}
+
+impl Drop for LinkChanges {
+    fn drop(&mut self) {
+        for (path, previous) in self.applied.drain(..).rev() {
+            let restored = match previous {
+                Some(target) => publish_link(&target, &path, true),
+                None => fs::remove_file(&path),
+            };
+            if let Err(e) = restored {
+                eprintln!("{} restoring {}: {e}", ui::yellow("warning:"), path.display());
+            }
+        }
+    }
+}
+
+fn publish_link(target: &Path, path: &Path, replace: bool) -> std::io::Result<()> {
+    if !replace {
+        return symlink(target, path);
+    }
+    let parent = path.parent().unwrap();
+    for attempt in 0..100 {
+        let tmp = parent.join(format!(".grabbit-link-{}-{attempt}", std::process::id()));
+        match symlink(target, &tmp) {
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            result => result?,
+        }
+        let result = fs::rename(&tmp, path);
+        if result.is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+        return result;
+    }
+    Err(std::io::Error::other("could not reserve a temporary link"))
 }
 
 /// `~/x` or `$HOME/x` -> absolute path; anything else must already be absolute.
@@ -1218,29 +1862,48 @@ fn expand_dest(d: &str) -> Res<PathBuf> {
     }
 }
 
-/// Point `dest` at the install: at its one top-level directory when it has exactly one (how
-/// most tarballs unpack), else at the install dir. Never replaces anything grabbit didn't make.
-fn link_dest(paths: &Paths, dest: &Path, dir: &Path) -> Res<()> {
-    let entries: Vec<_> = read_dir(dir).into_iter().filter(|e| !e.file_name().is_some_and(|n| n == OK_MARK)).collect();
-    let target = match entries.as_slice() {
-        [one] if one.is_dir() => one.clone(),
-        _ => dir.to_path_buf(),
-    };
-    match fs::read_link(dest) {
-        Ok(cur) if cur == target => return Ok(()),
-        Ok(cur) if cur.starts_with(&paths.store) => {}
-        Err(_) if fs::symlink_metadata(dest).is_err() => {}
-        _ => return Err(format!("dest {} exists and is not grabbit's link; move it away", dest.display())),
-    }
-    let parent = dest.parent().ok_or("dest has no parent")?;
-    fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
-    let tmp = parent.join(format!(".{}.grabbit", dest.file_name().unwrap_or_default().to_string_lossy()));
-    let _ = fs::remove_file(&tmp);
-    symlink(&target, &tmp).and_then(|_| fs::rename(&tmp, dest)).map_err(|e| format!("{}: {e}", dest.display()))
+/// Resolve existing parent directories while leaving the destination symlink itself alone.
+fn dest_key(dest: &Path) -> PathBuf {
+    dest.ancestors().skip(1).find_map(|parent| {
+        let tail = dest.strip_prefix(parent).ok()?;
+        Some(fs::canonicalize(parent).ok()?.join(tail))
+    }).unwrap_or_else(|| dest.to_path_buf())
 }
 
-fn unlink_dest(paths: &Paths, dest: &Path) {
-    if fs::read_link(dest).is_ok_and(|t| t.starts_with(&paths.store)) {
+/// Point `dest` at the install: at its one top-level directory when it has exactly one (how
+/// most tarballs unpack), else at the install dir. Never replaces anything grabbit didn't make.
+fn link_dest(dest: &Path, dir: &Path, previous_dir: Option<&Path>, links: &mut LinkChanges) -> Res<()> {
+    let target = dest_target(dir);
+    let Some(previous) = dest_link_change(dest, Some(&target), previous_dir)? else { return Ok(()) };
+    let parent = dest.parent().ok_or("dest has no parent")?;
+    fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+    links.set(dest.to_path_buf(), &target, previous)
+}
+
+fn dest_target(dir: &Path) -> PathBuf {
+    let entries: Vec<_> = read_dir(dir).into_iter().filter(|e| !e.file_name().is_some_and(|n| n == OK_MARK)).collect();
+    match entries.as_slice() {
+        [one] if one.is_dir() => one.clone(),
+        _ => dir.to_path_buf(),
+    }
+}
+
+/// A missing outer option means the destination already points to the desired target.
+fn dest_link_change(dest: &Path, target: Option<&Path>, previous_dir: Option<&Path>) -> Res<Option<Option<PathBuf>>> {
+    match fs::read_link(dest) {
+        Ok(cur) if Some(cur.as_path()) == target => Ok(None),
+        Ok(cur) if previous_dir.is_some_and(|d| is_dest_target(&cur, d)) => Ok(Some(Some(cur))),
+        Err(_) if fs::symlink_metadata(dest).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) => Ok(Some(None)),
+        _ => Err(format!("dest {} exists and is not grabbit's link; move it away", dest.display())),
+    }
+}
+
+fn is_dest_target(target: &Path, dir: &Path) -> bool {
+    target == dir || target.parent() == Some(dir)
+}
+
+fn unlink_dest(dest: &Path, dir: &Path) {
+    if fs::read_link(dest).is_ok_and(|t| is_dest_target(&t, dir)) {
         let _ = fs::remove_file(dest);
         eprintln!("{}", ui::pkg_line(&dest.display().to_string(), 0, ui::Change::Gone));
     }
@@ -1281,7 +1944,7 @@ fn prune(paths: &Paths, pkgs: &BTreeMap<String, Pkg>, lock: &BTreeMap<String, Lo
             }
             continue;
         }
-        let keep = lock.get(&name).map(|l| paths.dir(&name, &l.version));
+        let keep = lock.get(&name).map(|l| paths.installed_dir(&name, l));
         for entry in read_dir(&pkg_dir).into_iter().filter(|e| Some(e) != keep.as_ref()) {
             if !forget_flatpak(&entry, pkgs) {
                 continue; // an entry whose app id changed: the old app's uninstall failed
@@ -1293,7 +1956,7 @@ fn prune(paths: &Paths, pkgs: &BTreeMap<String, Pkg>, lock: &BTreeMap<String, Lo
     for f in read_dir(&applications(paths)) {
         let n = f.file_name().unwrap_or_default().to_string_lossy().into_owned();
         let Some(pkg) = n.strip_prefix("grabbit-app-").and_then(|r| r.strip_suffix(".desktop")) else { continue };
-        let keep = lock.get(pkg).is_some_and(|l| [APPIMAGE_RUN, FLATPAK_RUN].iter().any(|f| paths.dir(pkg, &l.version).join(f).exists()));
+        let keep = lock.get(pkg).is_some_and(|l| [APPIMAGE_RUN, FLATPAK_RUN].iter().any(|f| paths.installed_dir(pkg, l).join(f).exists()));
         if !pkgs.contains_key(pkg) || !keep {
             let _ = fs::remove_file(&f);
         }
@@ -1332,7 +1995,7 @@ fn applications(paths: &Paths) -> PathBuf {
 
 /// The AppImage's own .desktop, as applications/grabbit-app-<name>.desktop: Exec runs the
 /// command on PATH, Icon is the bundled icon's path, TryExec is dropped.
-fn export_appimage_desktop(paths: &Paths, name: &str, dir: &Path) -> Res<()> {
+fn export_appimage_desktop(paths: &Paths, name: &str, cmd: &str, dir: &Path) -> Res<()> {
     let root = dir.join(APPIMAGE_ROOT);
     let Some(src) = read_dir(&root).into_iter().find(|f| f.extension().is_some_and(|e| e == "desktop")) else { return Ok(()) };
     let text = fs::read_to_string(&src).map_err(|e| e.to_string())?;
@@ -1340,22 +2003,20 @@ fn export_appimage_desktop(paths: &Paths, name: &str, dir: &Path) -> Res<()> {
         let n = n.trim();
         ["png", "svg", "xpm"].iter().map(|e| root.join(format!("{n}.{e}"))).chain([root.join(".DirIcon")]).find(|f| f.exists())
     };
-    let bin = paths.bin.join(name);
+    let bin = env_pkg::desktop_exec_path(&paths.bin.join(cmd));
     let out: Vec<String> = text
         .lines()
         .filter(|l| !l.starts_with("TryExec="))
         .map(|l| match l.split_once('=') {
             Some(("Exec", v)) => {
                 let args = v.trim().split_once(' ').map_or("", |(_, a)| a);
-                format!("Exec={} {args}", bin.display()).trim_end().to_string()
+                format!("Exec={bin} {args}").trim_end().to_string()
             }
             Some(("Icon", v)) => icon(v).map_or(l.to_string(), |f| format!("Icon={}", f.display())),
             _ => l.to_string(),
         })
         .collect();
-    let apps = applications(paths);
-    fs::create_dir_all(&apps).map_err(|e| e.to_string())?;
-    fs::write(apps.join(format!("grabbit-app-{name}.desktop")), out.join("\n") + "\n").map_err(|e| e.to_string())
+    write_app_desktop(paths, name, &out)
 }
 
 /// The app's exported .desktop, as applications/grabbit-app-<name>.desktop (flatpak's own
@@ -1383,9 +2044,15 @@ fn export_flatpak_desktop(paths: &Paths, name: &str, id: &str) -> Res<()> {
             _ => l.to_string(),
         })
         .collect();
+    write_app_desktop(paths, name, &out)
+}
+
+fn write_app_desktop(paths: &Paths, name: &str, lines: &[String]) -> Res<()> {
     let apps = applications(paths);
     fs::create_dir_all(&apps).map_err(|e| e.to_string())?;
-    fs::write(apps.join(format!("grabbit-app-{name}.desktop")), out.join("\n") + "\n").map_err(|e| e.to_string())
+    let dest = apps.join(format!("grabbit-app-{name}.desktop"));
+    let tmp = dest.with_extension("desktop.new");
+    fs::write(&tmp, lines.join("\n") + "\n").and_then(|_| fs::rename(&tmp, &dest)).map_err(|e| e.to_string())
 }
 
 fn read_dir(dir: &Path) -> Vec<PathBuf> {
@@ -1473,7 +2140,101 @@ mod tests {
         assert_eq!(envs["debian"].backend_image(), ("apt", "debian:trixie"));
         fs::write(&f, "x:\n  module: nope\n").unwrap();
         assert!(load_manifest(&f).is_err_and(|e| e.contains("no module nope")));
+        // defaults: beat the module's, lose to the section's own
+        fs::write(&f, "defaults:\n  image: d/e\narch:\n  packages:\n    jq:\nkali:\n  image: x/y\n  packages:\n    a:\n").unwrap();
+        let (_, envs) = load_manifest(&f).unwrap();
+        assert_eq!(envs["arch"].backend_image(), ("pacman", "d/e"));
+        assert_eq!(envs["kali"].backend_image(), ("apt", "x/y"));
+        fs::write(&f, "defaults:\n  packages:\n    jq:\n").unwrap();
+        assert!(load_manifest(&f).is_err_and(|e| e.contains("defaults: packages")));
+        fs::write(&f, "defaults:\n  keep: 2\n").unwrap();
+        assert!(load_manifest(&f).unwrap().1.is_empty(), "defaults is no environment");
         let _ = fs::remove_file(&f);
+    }
+
+    #[test]
+    fn bin_globs() {
+        let d = env::temp_dir().join(format!("grabbit-glob-{}", std::process::id()));
+        for py in ["python3.9", "python3.14"] {
+            fs::create_dir_all(d.join("lib").join(py).join("site-packages/X")).unwrap();
+        }
+        for py in ["python3.9", "python3.14"] {
+            fs::write(d.join("lib").join(py).join("site-packages/X/q"), "").unwrap();
+        }
+        assert_eq!(glob_path(&d, "lib/python*/site-packages/X/q"), d.join("lib/python3.14/site-packages/X/q"));
+        assert_eq!(glob_path(&d, "lib/py*3.9/site-packages"), d.join("lib/python3.9/site-packages"));
+        assert_eq!(glob_path(&d, "nope*/q"), d.join("nope*/q"));
+        fs::write(d.join("lib/python3.9/site-packages/X/only-old"), "").unwrap();
+        assert_eq!(glob_path(&d, "lib/python*/site-packages/X/only-old"), d.join("lib/python3.9/site-packages/X/only-old"));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    proptest::proptest! {
+        /// glob_path returns an existing match when there is one, otherwise the literal path, and
+        /// a path with no `*` is always the literal join.
+        #[test]
+        fn glob_path_picks_an_existing_match_or_the_literal(
+            versions in proptest::collection::btree_set("[0-9]{1,2}\\.[0-9]{1,2}", 1..5),
+            pick in "[a-z]{1,5}",
+        ) {
+            static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let d = env::temp_dir().join(format!("grabbit-globprop-{}-{}", std::process::id(), N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+            for v in &versions {
+                fs::create_dir_all(d.join(format!("lib/python{v}/site"))).unwrap();
+            }
+            proptest::prop_assume!(!"python".starts_with(pick.as_str()));
+            let found = glob_path(&d, "lib/python*/site");
+            proptest::prop_assert!(found.is_dir(), "{} does not exist", found.display());
+            proptest::prop_assert_eq!(glob_path(&d, &format!("lib/{pick}*/site")), d.join(format!("lib/{pick}*/site")));
+            proptest::prop_assert_eq!(glob_path(&d, "lib/plain/site"), d.join("lib/plain/site"));
+            let _ = fs::remove_dir_all(&d);
+        }
+    }
+
+    #[test]
+    fn holds() {
+        assert!(hold_matches("1.2", "1.2") && hold_matches("1.2", "v1.2.7") && hold_matches("1.2", "1.2-rc1"));
+        assert!(!hold_matches("1.2", "1.20.0") && !hold_matches("1.2", "1.3.0") && !hold_matches("1", "10.0"));
+        let vs = ["1.2.9", "1.2.10", "1.2.11-beta", "1.3.0", "v1.2.3"];
+        assert_eq!(newest_held("1.2", vs), Some("1.2.10"));
+        assert_eq!(newest_held("1.2.11-beta", vs), Some("1.2.11-beta"));
+        assert_eq!(newest_held("2", vs), None);
+        let f = env::temp_dir().join(format!("grabbit-holds-{}.yaml", std::process::id()));
+        let load = |y: &str| {
+            fs::write(&f, y).unwrap();
+            load_manifest(&f).map(|(p, _)| p)
+        };
+        let p = load("npm:\n  a: { hold: true }\n  b: { src: x, hold: \"1.2\" }\n  c: { hold: false }\n").unwrap();
+        assert_eq!((p["a"].hold.clone(), p["b"].hold.clone(), p["c"].hold.clone()), (Some(Hold::Keep), Some(Hold::Prefix("1.2".into())), None));
+        assert!(load("npm:\n  a: { hold: 1.10 }\n").is_err_and(|e| e.contains("quote")));
+        assert!(load("npm:\n  a: { hold: \"v\" }\n").is_err());
+        assert!(load("feed:\n  a: { src: https://x, url: /u, hold: \"1\" }\n").is_err_and(|e| e.contains("prefix hold")));
+        assert!(load("kali:\n  packages:\n    nmap: { hold: true }\n").is_err());
+        // a hold is not an install input: editing it never reinstalls
+        let plain = load("npm:\n  a:\n").unwrap();
+        assert_eq!(install_spec(&p["a"]).unwrap(), install_spec(&plain["a"]).unwrap());
+        let _ = fs::remove_file(&f);
+    }
+
+    #[test]
+    fn source_ids() {
+        for (s, id) in [("github", "o/r"), ("gitlab", "group/sub/proj"), ("gitlab", "my.group/x"), ("codeberg", "o/r"), ("forgejo", "git.example.org/o/r"), ("go", "golang.org/x/tools/cmd/goimports"), ("gem", "rubocop")] {
+            assert!(source_id_ok(s, id).is_ok(), "{s}:{id}");
+        }
+        for (s, id) in [("github", "o/r/x"), ("gitlab", "x"), ("forgejo", "o/r"), ("go", "tools"), ("go", "x.org/../y"), ("gem", "a/b"), ("github", "-o/r")] {
+            assert!(source_id_ok(s, id).is_err(), "{s}:{id}");
+        }
+    }
+
+    #[test]
+    fn gem_executables_from_spec() {
+        let d = env::temp_dir().join(format!("grabbit-gem-{}", std::process::id()));
+        fs::create_dir_all(d.join("specifications")).unwrap();
+        fs::write(d.join("specifications/rubocop-1.2.0.gemspec"), "  s.bindir = \"exe\".freeze\n  s.executables = [\"rubocop\".freeze, \"rubocop-x\".freeze]\n").unwrap();
+        fs::write(d.join("specifications/rubocop-ast-1.0.gemspec"), "  s.executables = [\"nope\".freeze]\n").unwrap();
+        assert_eq!(gem_executables("rubocop", "1.2.0", &d), ["rubocop", "rubocop-x"]);
+        assert!(gem_executables("rubocop", "9", &d).is_empty());
+        let _ = fs::remove_dir_all(&d);
     }
 
     #[test]

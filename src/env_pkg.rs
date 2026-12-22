@@ -13,8 +13,10 @@ use crate::{Pkg, Res, run, run_with_input, verify};
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::{CString, OsString, c_char, c_int};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, Write};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -22,24 +24,50 @@ use std::process::{Command, Stdio};
 use crate::ui;
 
 /// Builtin source kinds; an environment can't take one of these names.
-pub const RESERVED: &[&str] = &["github", "appimage", "flathub", "npm", "pypi", "cargo", "feed", "https", "http", "bin"];
+pub const RESERVED: &[&str] = &[
+    "github", "gitlab", "codeberg", "forgejo", "appimage", "flathub", "npm", "pypi", "cargo", "go", "gem", "feed", "https", "http", "bin", "defaults",
+];
 
 const RUNNER: &str = include_str!("../runner/grabbit-run");
+const GENERATION_BIN: &str = "gen.bin";
+const GENERATION_RUNTIME: &str = "gen.runtime";
+const ACTIVE_BIN: &str = "current/gen.bin";
+
+/// Exchange directory entries in one operation, including a directory and a symlink.
+pub fn exchange_paths(a: &Path, b: &Path) -> std::io::Result<()> {
+    unsafe extern "C" {
+        fn renameat2(olddirfd: c_int, oldpath: *const c_char, newdirfd: c_int, newpath: *const c_char, flags: u32) -> c_int;
+    }
+    const AT_FDCWD: c_int = -100;
+    const RENAME_EXCHANGE: u32 = 2;
+    let a = CString::new(a.as_os_str().as_bytes())?;
+    let b = CString::new(b.as_os_str().as_bytes())?;
+    if unsafe { renameat2(AT_FDCWD, a.as_ptr(), AT_FDCWD, b.as_ptr(), RENAME_EXCHANGE) } == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
 
 /// Put the runner in the store as `.grabbit-run` when it differs; return its path. Environments'
 /// commands are links or wrappers that run it; the profile links `grabbit-run` to it.
 pub fn install_runner(store: &Path) -> Res<PathBuf> {
-    let bin = store;
-    let p = bin.join(".grabbit-run");
+    let p = store.join(".grabbit-run");
     if fs::read_to_string(&p).is_ok_and(|cur| cur == RUNNER) {
         return Ok(p);
     }
-    fs::create_dir_all(bin).map_err(es)?;
-    let tmp = bin.join(".grabbit-run.new");
-    fs::write(&tmp, RUNNER)
-        .and_then(|_| fs::set_permissions(&tmp, std::os::unix::fs::PermissionsExt::from_mode(0o755)))
+    fs::create_dir_all(store).map_err(es)?;
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |t| t.as_nanos());
+    let tmp = store.join(format!(".grabbit-run.{}.{stamp}.new", std::process::id()));
+    let mut file = OpenOptions::new().write(true).create_new(true).open(&tmp).map_err(es)?;
+    if let Err(e) = file
+        .write_all(RUNNER.as_bytes())
+        .and_then(|_| file.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o755)))
         .and_then(|_| fs::rename(&tmp, &p))
-        .map_err(|e| format!("{}: {e}", p.display()))?;
+    {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("{}: {e}", p.display()));
+    }
     Ok(p)
 }
 
@@ -62,8 +90,8 @@ pub const MODULES: &[Module] = &[
     Module {
         name: "kali",
         settings: "image: kalilinux/kali-last-release\nsources: ['deb http://http.kali.org/kali kali-last-snapshot main contrib non-free non-free-firmware']",
-        // the menu entries and icons grabbit exports for listed tools; Qt GUIs on Wayland (a Recommends)
-        packages: &["kali-menu", "qt6-wayland"],
+        // the menu entries and icons grabbit exports for listed tools (the Wayland plugin: display)
+        packages: &["kali-menu"],
     },
     Module {
         name: "debian",
@@ -81,6 +109,8 @@ pub const MODULES: &[Module] = &[
         packages: &[],
     },
     Module { name: "alpine", settings: "backend: apk\nimage: alpine:latest", packages: &[] },
+    Module { name: "void", settings: "backend: xbps\nimage: ghcr.io/void-linux/void-glibc:latest", packages: &[] },
+    Module { name: "fedora", settings: "backend: dnf\nimage: fedora:latest", packages: &[] },
 ];
 
 pub fn module(name: &str) -> Option<&'static Module> {
@@ -93,15 +123,17 @@ const NO_EXPORT: &[&str] = &["grabbit", "grabbit-run", "sudo", "doas", "su", "sh
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Env {
-    /// "apt" (Debian, Kali, Ubuntu images), "pacman" (archlinux images) or "apk" (alpine images)
+    /// "apt" (Debian, Kali, Ubuntu images), "pacman" (archlinux images), "apk" (alpine images),
+    /// "xbps" (Void images) or "dnf" (Fedora images)
     #[serde(default = "apt")]
     backend: String,
-    /// Docker Hub image for generation 0, name[:tag]
+    /// image for generation 0, [registry/]name[:tag] (Docker Hub without a registry)
     image: String,
     /// apt: source lines, signed by keys the image already has.
     /// pacman: mirror URLs using $repo and $arch; empty keeps the image's mirrorlist.
     /// apk: repository URLs (https://dl-cdn.alpinelinux.org/alpine/v3.23/main); empty keeps
-    /// the image's /etc/apk/repositories.
+    /// the image's /etc/apk/repositories. xbps: repository URLs; empty keeps the image's.
+    /// dnf: none (the image's repositories).
     #[serde(default)]
     sources: Vec<String>,
     /// where generations live; default: the store, as <env>/
@@ -126,6 +158,12 @@ pub struct Env {
     testcmd: Vec<String>,
     #[serde(default)]
     hooks: Vec<String>,
+    /// auto (follow the host), wayland or x11: the Wayland plugins GUIs need, and how they run
+    #[serde(default = "auto")]
+    display: String,
+    /// auto (the host's GPUs), amd, intel, nvidia or none: the OpenCL driver for GPU compute
+    #[serde(default = "auto")]
+    gpu: String,
 }
 
 #[cfg(test)]
@@ -137,6 +175,9 @@ impl Env {
 
 fn apt() -> String {
     "apt".into()
+}
+fn auto() -> String {
+    "auto".into()
 }
 fn yes() -> bool {
     true
@@ -172,11 +213,19 @@ impl Ids {
             let text = fs::read_to_string(file).ok()?;
             let line = text.lines().find(|l| l.split(':').next() == Some(user.as_str()))?;
             let mut f = line.split(':').skip(1);
-            Some((f.next()?.parse().ok()?, f.next()?.parse().ok()?))
+            let mut number = || {
+                let v = f.next()?;
+                v.bytes().all(|b| b.is_ascii_digit()).then(|| v.parse().ok()).flatten()
+            };
+            Some((number()?, number()?))
         };
         let (su, sc) = sub("/etc/subuid")?;
         let (sg, gc) = sub("/etc/subgid")?;
-        (sc > uid + 1 && gc > gid + 1).then_some(Ids { uid, gid, user, su, sc, sg, gc })
+        let max = u64::from(u32::MAX);
+        let fits = |first: u64, count: u64, id: u64| {
+            id < max && count > id + 1 && first.checked_add(count).is_some_and(|end| end <= max)
+        };
+        (fits(su, sc, uid) && fits(sg, gc, gid)).then_some(Ids { uid, gid, user, su, sc, sg, gc })
     }
 }
 
@@ -224,7 +273,7 @@ impl<'a> Ctx<'a> {
             "aarch64" => "arm64",
             _ => "",
         };
-        Ok(Ctx {
+        let ctx = Ctx {
             name: name.to_string(),
             env,
             pkgs,
@@ -237,12 +286,74 @@ impl<'a> Ctx<'a> {
             user_home,
             arch,
             ids: Ids::load(),
-        })
+        };
+        ctx.migrate_meta_names();
+        Ok(ctx)
+    }
+
+    /// Older generations name their metadata `cyber.*` (kbinbox's name): rename it
+    /// to `gen.*` once, and the `bin` link with it. A running build (lock held) or a failure
+    /// leaves it for the next command; until then only reads of the old names miss.
+    fn migrate_meta_names(&self) {
+        let old = |g: u64| crate::read_dir(&self.gen_dir(g)).iter().any(|e| e.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("cyber.")));
+        if !self.gens().into_iter().any(old) {
+            return;
+        }
+        let Ok(_l) = self.lock() else { return };
+        let script = r#"set -e
+for g in "$1"/gens/*/; do
+  for x in lock conf date runtime base image bin; do
+    if [ -e "$g/cyber.$x" ] && [ ! -e "$g/gen.$x" ]; then mv -T -- "$g/cyber.$x" "$g/gen.$x"; fi
+  done
+done
+if [ "$(readlink -- "$1/bin")" = current/cyber.bin ]; then
+  rm -f -- "$1/.bin.lnk"; ln -s current/gen.bin "$1/.bin.lnk"; mv -T -- "$1/.bin.lnk" "$1/bin"
+fi"#;
+        match self.ns_sh(script, &[&self.home]).and_then(|mut c| status(&mut c)) {
+            Ok(()) => log!("{}: renamed generation metadata cyber.* to gen.*", self.name),
+            Err(e) => log!("warning: {}: generation metadata keeps its old cyber.* names: {e}", self.name),
+        }
     }
 
     /// Where this environment's exported commands are; the profile links into it.
     pub fn bin_dir(&self) -> PathBuf {
         self.home.join("bin")
+    }
+
+    /// The current generation's packages and versions (its gen.lock), and its number.
+    pub fn current_versions(&self) -> Option<(u64, BTreeMap<String, String>)> {
+        let g = self.current()?;
+        let lock = fs::read_to_string(self.gen_dir(g).join("gen.lock")).ok()?;
+        Some((g, lock.lines().filter_map(|l| l.split_once('\t')).map(|(n, v)| (n.to_string(), v.to_string())).collect()))
+    }
+
+    /// A listed spec's installed name (aur/x -> x, apt x=1.2 -> x).
+    pub fn installed_name<'s>(&self, spec: &'s str) -> &'s str {
+        self.pkg_name(spec)
+    }
+
+    pub(super) fn has_subids(&self) -> bool {
+        self.ids.is_some()
+    }
+
+    pub(super) fn raw_settings(&self) -> (&[String], &str) {
+        (&self.env.raw, &self.env.elevate)
+    }
+
+    /// Run in this environment's current generation, using its runtime settings.
+    pub fn command(&self, args: &[OsString]) -> Res<Command> {
+        if args.first().is_none_or(|arg| arg.is_empty()) {
+            return Err("expected a command after --".into());
+        }
+        if !self.home.join("current/usr").is_dir() {
+            return Err(format!("env {}: no active root filesystem; run grabbit sync or grabbit env {} bootstrap", self.name, self.name));
+        }
+        let mut command = Command::new(&self.runner);
+        command.env("GRABBIT_HOME", &self.home).arg("--").args(args);
+        for var in ["GRABBIT_ROOT", "GRABBIT_GEN", "GRABBIT_CONFIG", "GRABBIT_PKG_LISTS", "GRABBIT_LISTS_AT", "GRABBIT_PKG_CACHE", "GRABBIT_CACHE_AT"] {
+            command.env_remove(var);
+        }
+        Ok(command)
     }
 
     fn apt(&self) -> bool {
@@ -285,6 +396,20 @@ impl<'a> Ctx<'a> {
         match self.env.backend.as_str() {
             "apt" => run(self.runner(root, d).args(["dpkg-query", "-W", "-f=${Package}\\t${Version}\\n"])),
             "apk" => Ok(self.apk_db(root, d)?.into_iter().map(|(n, v, _)| format!("{n}\t{v}")).collect::<Vec<_>>().join("\n")),
+            // "ii name-1.2_1  description"
+            "xbps" => Ok(run(self.runner(root, d).args(["xbps-query", "-l"]))?
+                .lines()
+                .filter_map(|l| xbps_split(l.split_whitespace().nth(1)?))
+                .map(|(n, v)| format!("{n}\t{v}"))
+                .collect::<Vec<_>>()
+                .join("\n")),
+            // the version as the cached file names it (name-VERSION.rpm); rpm's own keys aren't packages
+            "dnf" => {
+                let out = run(self.runner(root, d).args(["rpm", "-qa", "--qf", "%{NAME}\\t%{VERSION}-%{RELEASE}.%{ARCH}\\n"]))?;
+                let mut v: Vec<&str> = out.lines().filter(|l| !l.starts_with("gpg-pubkey\t")).collect();
+                v.sort();
+                Ok(v.join("\n"))
+            }
             _ => {
                 let mut c = self.runner(root, d);
                 self.share_dirs(&mut c); // without the sync dir pacman warns about every repo
@@ -305,8 +430,11 @@ impl<'a> Ctx<'a> {
     fn validate_env(&self) -> Res<()> {
         let e = self.env;
         let who = self.name.to_string();
-        if !["apt", "pacman", "apk"].contains(&e.backend.as_str()) {
-            return Err(format!("{who}: backend {:?} is not supported (apt, pacman or apk)", e.backend));
+        if !["apt", "pacman", "apk", "xbps", "dnf"].contains(&e.backend.as_str()) {
+            return Err(format!("{who}: backend {:?} is not supported (apt, pacman, apk, xbps or dnf)", e.backend));
+        }
+        if e.backend == "dnf" && !e.sources.is_empty() {
+            return Err(format!("{who}: dnf environments use the image's repositories; drop sources"));
         }
         if self.arch.is_empty() {
             return Err(format!("unsupported architecture {} (amd64 and arm64 only)", std::env::consts::ARCH));
@@ -314,17 +442,24 @@ impl<'a> Ctx<'a> {
         if e.image.is_empty() || (self.apt() && e.sources.is_empty()) {
             return Err(format!("{who}: needs image{}", if self.apt() { " and sources" } else { "" }));
         }
-        if !self.apt() && e.recommends {
-            return Err(format!("{who}: recommends is apt-only ({} never installs optional dependencies)", e.backend));
+        if !self.apt() && e.backend != "dnf" && e.recommends {
+            return Err(format!("{who}: recommends is for apt and dnf ({} never installs optional dependencies)", e.backend));
         }
         if let Some(s) = e.sources.iter().find(|s| !self.apt() && (!s.starts_with("https://") && !s.starts_with("http://") || s.contains(char::is_whitespace))) {
-            return Err(match self.apk() {
-                true => format!("{who}: apk sources are repository URLs (https://.../alpine/v3.23/main), not {s:?}"),
-                false => format!("{who}: pacman sources are mirror URLs (https://.../$repo/os/$arch), not {s:?}"),
+            return Err(match e.backend.as_str() {
+                "apk" => format!("{who}: apk sources are repository URLs (https://.../alpine/v3.23/main), not {s:?}"),
+                "xbps" => format!("{who}: xbps sources are repository URLs (https://repo-default.voidlinux.org/current), not {s:?}"),
+                _ => format!("{who}: pacman sources are mirror URLs (https://.../$repo/os/$arch), not {s:?}"),
             });
         }
         if !e.raw.is_empty() && !self.raw_ok {
             return Err(format!("{who}: raw needs the environment in ~/.local/share/grabbit/{} (raw mode's helper looks nowhere else)", self.name));
+        }
+        if !["auto", "wayland", "x11"].contains(&e.display.as_str()) {
+            return Err(format!("{who}: display is auto, wayland or x11, not {:?}", e.display));
+        }
+        if !["auto", "amd", "intel", "nvidia", "none"].contains(&e.gpu.as_str()) {
+            return Err(format!("{who}: gpu is auto, amd, intel, nvidia or none, not {:?}", e.gpu));
         }
         if let Some(b) = e.binds.iter().find(|b| !b.starts_with('/')) {
             return Err(format!("{who}: binds entries must be absolute paths: {b}"));
@@ -342,13 +477,16 @@ impl<'a> Ctx<'a> {
             if pkg.starts_with("aur/") && (!self.is_pacman() || pkg.len() == 4) {
                 return Err(format!("{}: aur/NAME needs backend: pacman and a name", p.src));
             }
-            let extra = match e.backend.as_str() {
-                "apt" => "+.:=/~-",
-                "apk" => "+._-=~",
-                _ => "+.@_/-",
+            // xbps and dnf: plain names, which may have capitals (Fedora's perl-Text-CSV, Void's SDL2)
+            let (extra, upper) = match e.backend.as_str() {
+                "apt" => ("+.:=/~-", false),
+                "apk" => ("+._-=~", false),
+                "xbps" | "dnf" => ("+._-", true),
+                _ => ("+.@_/-", false),
             };
-            let ok = pkg.starts_with(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit())
-                && pkg.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || extra.contains(c));
+            let letter = |c: char| c.is_ascii_lowercase() || (upper && c.is_ascii_uppercase());
+            let ok = pkg.starts_with(|c: char| letter(c) || c.is_ascii_digit())
+                && pkg.chars().all(|c| letter(c) || c.is_ascii_digit() || extra.contains(c));
             if !ok {
                 return Err(format!("{}: not a{} {} package name", p.src, if self.apt() || self.apk() { "n" } else { "" }, e.backend));
             }
@@ -363,8 +501,11 @@ impl<'a> Ctx<'a> {
 
     // ---- the generated config ---------------------------------------------------------
 
-    /// The runner's config (bash) for this environment. Each generation keeps the copy that
-    /// built it; the runner reads the live one for raw=(), binds=(), exports=() and elevate=.
+    fn smoke_commands(&self) -> impl Iterator<Item = &str> {
+        self.env.testcmd.iter().chain(self.pkgs.iter().filter_map(|p| p.testcmd.as_ref())).map(String::as_str)
+    }
+
+    /// Preserve the generation config format used for rebuild comparisons and diffs.
     pub fn render(&self) -> String {
         let q = |s: &str| format!("'{}'", s.replace('\'', r"'\''"));
         let arr = |name: &str, items: &[String]| {
@@ -376,13 +517,12 @@ impl<'a> Ctx<'a> {
         };
         let flag = |b: bool| if b { "1" } else { "0" };
         let e = self.env;
-        let (mut packages, mut exports, mut smoke) = (vec![], vec![], e.testcmd.clone());
+        let (mut packages, mut exports) = (vec![], vec![]);
         for p in &self.pkgs {
             packages.push(p.kind().1.to_string());
             for (cmd, inner) in p.bin.iter().flatten() {
                 exports.push(if cmd == inner { cmd.clone() } else { format!("{cmd}={inner}") });
             }
-            smoke.extend(p.testcmd.clone());
         }
         let mut s = format!("# Generated by grabbit from the {0}: section of packages.yaml.\n", self.name);
         s += "# Edit packages.yaml, not this file: grabbit sync rewrites it.\n";
@@ -398,10 +538,79 @@ impl<'a> Ctx<'a> {
         s += &arr("exports", &exports);
         s += &arr("raw", &e.raw);
         s += &arr("binds", &e.binds);
-        s += &arr("smoke", &smoke);
+        s += &arr("smoke", &self.smoke_commands().map(String::from).collect::<Vec<_>>());
         s += &arr("hooks", &e.hooks);
+        // only when set: a new key in every config would rebuild every environment once
+        for (k, v) in [("display", &e.display), ("gpu", &e.gpu)] {
+            if v != "auto" {
+                s += &format!("{k}={}\n", q(v));
+            }
+        }
         s += &arr("locales", &host_locales());
+        s += &arr("extras", &self.host_extras());
         s
+    }
+
+    /// Packages that follow the host, as `trigger extra` lines: the build installs an extra
+    /// when its trigger is installed, so the Wayland plugin comes only with Qt and an OpenCL
+    /// driver only with the OpenCL loader. Like locales, never a rebuild on its own.
+    fn host_extras(&self) -> Vec<String> {
+        let e = self.env;
+        type Extras = &'static [(&'static str, &'static str)];
+        let by_backend = |apt: Extras, pacman: Extras, apk: Extras, xbps: Extras, dnf: Extras| match e.backend.as_str() {
+            "apt" => apt,
+            "pacman" => pacman,
+            "xbps" => xbps,
+            "dnf" => dnf,
+            _ => apk,
+        };
+        let mut v: Vec<(&str, &str)> = vec![];
+        let wayland = match e.display.as_str() {
+            // or a Wayland session's socket, for a build from cron or ssh
+            "auto" => std::env::var_os("WAYLAND_DISPLAY").is_some_and(|d| !d.is_empty()) || wayland_socket(),
+            d => d == "wayland",
+        };
+        if wayland {
+            v.extend(by_backend(
+                &[("libqt6gui6", "qt6-wayland"), ("libqt6gui6t64", "qt6-wayland"), ("libqt5gui5", "qtwayland5"), ("libqt5gui5t64", "qtwayland5")],
+                &[("qt6-base", "qt6-wayland"), ("qt5-base", "qt5-wayland")],
+                &[("qt6-qtbase", "qt6-qtwayland"), ("qt5-qtbase", "qt5-qtwayland")],
+                &[("qt6-base", "qt6-wayland"), ("qt5", "qt5-wayland")],
+                &[("qt6-qtbase-gui", "qt6-qtwayland"), ("qt5-qtbase-gui", "qt5-qtwayland")],
+            ));
+        }
+        // the host themes Qt through qt6ct (its config is in your shared home)
+        if std::env::var("QT_QPA_PLATFORMTHEME").is_ok_and(|t| t == "qt6ct") {
+            v.extend(by_backend(
+                &[("libqt6gui6", "qt6ct"), ("libqt6gui6t64", "qt6ct")],
+                &[("qt6-base", "qt6ct")],
+                &[("qt6-qtbase", "qt6ct")],
+                &[("qt6-base", "qt6ct")],
+                &[("qt6-qtbase-gui", "qt6ct")],
+            ));
+        }
+        let gpus = match e.gpu.as_str() {
+            "auto" => host_gpus(),
+            "none" => vec![],
+            g => vec![g.to_string()],
+        };
+        for g in gpus {
+            // nvidia: none; the runner maps in the host driver's own libraries
+            v.extend(match (e.backend.as_str(), g.as_str()) {
+                ("apt", "amd") => &[("ocl-icd-libopencl1", "mesa-opencl-icd")][..],
+                ("apt", "intel") => &[("ocl-icd-libopencl1", "intel-opencl-icd")],
+                ("pacman", "amd") => &[("ocl-icd", "opencl-mesa")],
+                ("pacman", "intel") => &[("ocl-icd", "intel-compute-runtime")],
+                ("xbps", "amd") => &[("ocl-icd", "mesa-opencl")],
+                ("dnf", "amd") => &[("ocl-icd", "mesa-libOpenCL")],
+                ("dnf", "intel") => &[("ocl-icd", "intel-compute-runtime")],
+                _ => &[],
+            });
+        }
+        let mut v: Vec<String> = v.iter().map(|(t, x)| format!("{t} {x}")).collect();
+        v.sort();
+        v.dedup();
+        v
     }
 
     fn write_live_conf(&self, text: &str) -> Res<()> {
@@ -421,6 +630,12 @@ impl<'a> Ctx<'a> {
         }
         let tmp = self.live_conf.with_extension("conf.grabbit");
         fs::write(&tmp, text).and_then(|_| fs::rename(&tmp, &self.live_conf)).map_err(|e| format!("{}: {e}", self.live_conf.display()))
+    }
+
+    fn refresh_live_conf(&self, text: &str) {
+        if let Err(e) = self.write_live_conf(text) {
+            log!("warning: {}: live.conf snapshot not updated: {e}", self.name);
+        }
     }
 
     // ---- process helpers ---------------------------------------------------------------
@@ -494,32 +709,62 @@ impl<'a> Ctx<'a> {
     }
 
     /// Like a Nix profile: only the commands of listed packages (plus exports=()) go on PATH,
-    /// as links to the runner. Dependencies stay inside the sandbox. Writes `bin.new` from
-    /// that generation's own config.
+    /// as links to the runner. Stage the generation's command directory and runtime settings.
     fn build_bins(&self, d: &Path) -> Res<()> {
         let out = self.home.join("bin.new");
         let _ = fs::remove_dir_all(&out);
         fs::create_dir_all(&out).map_err(es)?;
-        let conf = d.join("cyber.conf");
-        if !conf.exists() {
-            return Ok(()); // generation 0: nothing listed
+        let result = self.prepare_bins(d, &out);
+        let _ = fs::remove_dir_all(&out);
+        result
+    }
+
+    fn prepare_bins(&self, d: &Path, out: &Path) -> Res<()> {
+        let path = d.join("gen.conf");
+        let settings = if d == self.gen_dir(0) || d == self.gens.join("0.tmp") {
+            BTreeMap::new()
+        } else {
+            let conf = fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+            parse_config(&conf).map_err(|e| format!("{}: {e}", path.display()))?
+        };
+        let mut runtime = String::new();
+        for key in ["raw", "binds", "exports", "elevate", "display"] {
+            for value in settings.get(key).into_iter().flatten() {
+                if value.contains('\0') {
+                    return Err(format!("{key}: embedded NUL in {}", path.display()));
+                }
+                runtime.push_str(key);
+                runtime.push('\0');
+                runtime.push_str(value);
+                runtime.push('\0');
+            }
         }
+        if !settings.is_empty() {
+            self.populate_bins(d, out, &settings)?;
+        }
+        self.put(&d.join(GENERATION_RUNTIME), &runtime)?;
+        status(self.ns()?.args(["mv", "-T", "--"]).arg(out).arg(d.join(GENERATION_BIN)))
+    }
+
+    fn populate_bins(&self, d: &Path, out: &Path, settings: &BTreeMap<String, Vec<String>>) -> Res<()> {
         let runner = &self.runner;
         run(self.runner(false, d).arg("true")).map_err(|_| format!("cannot run {}; current and bin unchanged", d.display()))?;
-        // Older generations' configs were written by hand: read them the way bash does.
-        let script = r#"packages=() exports=(); . "$1"; printf '%s\n' "${packages[@]}"; echo ---; printf '%s\n' "${exports[@]%%=*}""#;
-        let lists = run(Command::new("bash").args(["-c", script, "_"]).arg(&conf))?;
-        let (pkgs, exports) = lists.split_once("---").ok_or("cannot read the generation's config")?;
-        let pkgs: Vec<&str> = pkgs.lines().filter(|l| !l.is_empty()).collect();
+        let backend = settings.get("backend").and_then(|b| b.first()).map_or("apt", String::as_str);
         // dpkg -L / pacman -Qlq exit non-zero if any name isn't an installed package (a virtual
         // name the package manager resolved): list the rest anyway.
-        let pkgs: Vec<&str> = pkgs.iter().map(|p| self.pkg_name(p)).collect();
-        let files = match self.env.backend.as_str() {
+        let pkgs: Vec<&str> = settings.get("packages").into_iter().flatten().filter(|p| !p.is_empty()).map(|p| pkg_name(backend, p)).collect();
+        let files = match backend {
             "apk" => {
                 let want: BTreeSet<&str> = pkgs.iter().copied().collect();
                 self.apk_db(false, d)?.into_iter().filter(|(n, _, _)| want.contains(n.as_str())).flat_map(|(_, _, f)| f).map(|f| f + "\n").collect()
             }
-            b => output(self.runner(false, d).args(if b == "apt" { ["dpkg", "-L"] } else { ["pacman", "-Qlq"] }).args(&pkgs)),
+            // one package per call; a link is listed as `path -> target`
+            "xbps" => pkgs
+                .iter()
+                .flat_map(|p| output(self.runner(false, d).args(["xbps-query", "-f", p])).lines().map(|l| l.split(" -> ").next().unwrap_or(l).to_string() + "\n").collect::<Vec<_>>())
+                .collect(),
+            "dnf" => output(self.runner(false, d).args(["rpm", "-ql", "--"]).args(&pkgs)),
+            b => output(self.runner(false, d).args(if b == "apt" { ["dpkg", "-L"] } else { ["pacman", "-Qlq"] }).arg("--").args(&pkgs)),
         };
         // A listed file can be missing: `exclude` (path-exclude / NoExtract) kept it out.
         let present = |f: &&str| fs::symlink_metadata(d.join(f.trim_start_matches('/'))).is_ok();
@@ -529,9 +774,25 @@ impl<'a> Ctx<'a> {
         // resolves, inside the generation, to a file a listed package installed.
         let linked = linked_cmds(d, &files);
         names.extend(linked.iter().map(String::as_str));
-        names.extend(exports.lines().filter(|l| !l.is_empty()));
+        let exported: BTreeSet<&str> = settings.get("exports").into_iter().flatten().map(|e| e.split('=').next().unwrap()).collect();
+        names.extend(exported.iter().copied());
+        // A command the host has stays the host's (inetutils' hostname, ifconfig), unless it is
+        // a listed package's own name or listed under bin:.
+        let listed: BTreeSet<&str> = pkgs.iter().copied().collect();
+        let on_host = |n: &str| ["/usr/bin", "/bin", "/usr/sbin", "/sbin"].iter().any(|d| Path::new(d).join(n).exists());
+        let (mut ours, mut host) = (vec![], vec![]);
         // Names come from package file lists, which packages and hooks control.
         for n in names.into_iter().filter(|n| safe_cmd(n) && !NO_EXPORT.contains(n)) {
+            match !listed.contains(n) && !exported.contains(n) && on_host(n) {
+                true => host.push(n),
+                false => ours.push(n),
+            }
+        }
+        if !host.is_empty() {
+            let g = d.file_name().unwrap_or_default().to_string_lossy();
+            log!("{}: generation {}: left to the host: {} (to export one anyway: bin: [CMD] on its package)", self.name, g.trim_end_matches(".tmp"), host.join(" "));
+        }
+        for n in ours {
             let lp = out.join(n);
             match self.default_home {
                 true => symlink(runner, &lp).map_err(es)?,
@@ -539,9 +800,8 @@ impl<'a> Ctx<'a> {
                     // The runner finds a generation through GRABBIT_HOME: a symlink can't carry it.
                     let q = |p: &Path| format!("'{}'", p.display().to_string().replace('\'', r"'\''"));
                     let body = format!(
-                        "#!/bin/sh\nexport GRABBIT_HOME={} GRABBIT_CONFIG={}\nexec {} '{n}' \"$@\"\n",
+                        "#!/bin/sh\nexport GRABBIT_HOME={}\nexec {} '{n}' \"$@\"\n",
                         q(&self.home),
-                        q(&self.live_conf),
                         q(runner)
                     );
                     fs::write(&lp, body).map_err(es)?;
@@ -552,29 +812,65 @@ impl<'a> Ctx<'a> {
         Ok(())
     }
 
-    /// Point current at generation n. Bins are built first, so a failure leaves current and
-    /// bin as they were.
-    fn flip(&self, n: u64, prebuilt: bool) -> Res<()> {
-        if !prebuilt {
-            self.build_bins(&self.gen_dir(n))?;
-        }
-        let h = &self.home;
-        let cur_new = h.join("current.new");
-        let _ = fs::remove_file(&cur_new);
-        symlink(format!("gens/{n}"), &cur_new).and_then(|_| fs::rename(&cur_new, h.join("current"))).map_err(es)?;
-        let (bin, old, new) = (h.join("bin"), h.join("bin.old"), h.join("bin.new"));
-        let _ = fs::remove_dir_all(&old);
-        if bin.is_dir() {
-            fs::rename(&bin, &old).map_err(es)?;
-        }
-        fs::rename(&new, &bin).map_err(es)?;
-        let _ = fs::remove_dir_all(&old);
+    fn bins_prepared(&self, n: u64) -> bool {
+        let d = self.gen_dir(n);
+        fs::symlink_metadata(d.join(GENERATION_BIN)).is_ok_and(|m| m.is_dir())
+            && fs::symlink_metadata(d.join(GENERATION_RUNTIME)).is_ok_and(|m| m.is_file())
+    }
+
+    /// Commands and runtime settings follow the same current symlink as the root filesystem.
+    fn flip(&self, n: u64) -> Res<()> {
+        self.activate(n)?;
+        let bin = self.bin_dir();
         log!("{}: current -> generation {n} ({} commands in {})", self.name, crate::read_dir(&bin).len(), bin.display());
-        // Menu entries are a convenience: a failure here never undoes the flip.
         if let Err(e) = self.export_desktop(&self.gen_dir(n)) {
             log!("warning: {}: menu entries not updated: {e}", self.name);
         }
         Ok(())
+    }
+
+    fn activate(&self, n: u64) -> Res<()> {
+        if !self.bins_prepared(n) {
+            self.build_bins(&self.gen_dir(n))?;
+        }
+        let cur_new = self.home.join("current.new");
+        let _ = fs::remove_file(&cur_new);
+        symlink(format!("gens/{n}"), &cur_new).map_err(es)?;
+        let activated = self.link_generation_bin().and_then(|()| fs::rename(&cur_new, self.home.join("current")).map_err(es));
+        if let Err(e) = activated {
+            let _ = fs::remove_file(&cur_new);
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    fn link_generation_bin(&self) -> Res<()> {
+        let bin = self.bin_dir();
+        if self.has_generation_bin() {
+            return Ok(());
+        }
+        if let Some(cur) = self.current().filter(|g| !self.bins_prepared(*g)) {
+            self.build_bins(&self.gen_dir(cur))?;
+        }
+        let migration = self.home.join(".bin.next");
+        let _ = fs::remove_file(&migration);
+        symlink(ACTIVE_BIN, &migration).map_err(es)?;
+        let result = match fs::symlink_metadata(&bin) {
+            Ok(m) if m.is_dir() => exchange_paths(&migration, &bin),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => fs::rename(&migration, &bin),
+            Ok(_) => Err(std::io::Error::other(format!("{} is not a grabbit bin directory", bin.display()))),
+            Err(e) => Err(e),
+        };
+        if let Err(e) = result {
+            let _ = fs::remove_file(&migration);
+            return Err(es(e));
+        }
+        let _ = fs::remove_dir_all(&migration);
+        Ok(())
+    }
+
+    fn has_generation_bin(&self) -> bool {
+        fs::read_link(self.bin_dir()).is_ok_and(|p| p == Path::new(ACTIVE_BIN))
     }
 
     /// Desktop entries for the exported commands, as ~/.local/share/applications/grabbit-<env>-*:
@@ -666,10 +962,10 @@ impl<'a> Ctx<'a> {
 
     /// Layer digests of `image` for this machine's architecture, and the Hub repository.
     fn image_layers(&self, image: &str) -> Res<(Vec<String>, String)> {
-        let (repo, tag) = image_ref(image)?;
-        let tok = hub_token(&repo)?;
-        let url = format!("https://registry-1.docker.io/v2/{repo}/manifests/{tag}");
-        let idx = hub_json(&url, &tok).map_err(|e| format!("no image {image} on Docker Hub ({e})"))?;
+        let (host, repo, tag) = image_ref(image)?;
+        let tok = hub_token(&host, &repo)?;
+        let url = format!("https://{host}/v2/{repo}/manifests/{tag}");
+        let idx = hub_json(&url, &tok).map_err(|e| format!("no image {image} on {} ({e})", registry_name(&host)))?;
         let man = match idx["manifests"].as_array() {
             Some(list) => {
                 let dg = list
@@ -677,7 +973,7 @@ impl<'a> Ctx<'a> {
                     .find(|m| m["platform"]["os"] == "linux" && m["platform"]["architecture"] == self.arch)
                     .and_then(|m| m["digest"].as_str())
                     .ok_or(format!("no linux/{} image for {image}", self.arch))?;
-                hub_json(&format!("https://registry-1.docker.io/v2/{repo}/manifests/{dg}"), &tok)?
+                hub_json(&format!("https://{host}/v2/{repo}/manifests/{dg}"), &tok)?
             }
             None => idx, // a single-platform image
         };
@@ -685,7 +981,7 @@ impl<'a> Ctx<'a> {
         if layers.is_empty() {
             return Err(format!("no layers found for {image}"));
         }
-        Ok((layers, repo))
+        Ok((layers, format!("{host}/{repo}")))
     }
 
     /// Unpack `image`'s layers in order into `dest`; return the layer digests.
@@ -705,9 +1001,11 @@ impl<'a> Ctx<'a> {
             }
             if !blob.exists() {
                 log!("downloading {image} sha256:{}", &hex[..12]);
-                let tok = hub_token(&repo)?; // tokens expire after minutes; a big layer can outlast one
+                let (host, repo) = repo.split_once('/').ok_or("bad repository")?;
+                let tok = hub_token(host, repo)?; // tokens expire after minutes; a big layer can outlast one
                 let part = cache.join(format!("{hex}.layer.part"));
-                let url = format!("https://registry-1.docker.io/v2/{repo}/blobs/{l}");
+                let url = format!("https://{host}/v2/{repo}/blobs/{l}");
+                // curl drops the header when a redirect leaves the registry (ghcr.io's blob storage)
                 status(Command::new("curl").args(["-fL#", "-H", &format!("Authorization: Bearer {tok}"), "-o"]).arg(&part).arg(url))?;
                 fs::rename(&part, &blob).map_err(es)?;
             }
@@ -738,42 +1036,64 @@ impl<'a> Ctx<'a> {
         if g0.exists() && !force {
             return Err(format!("env {} is already initialised ({} exists); use init --force to rebuild generation 0", self.name, g0.display()));
         }
-        self.make_gen0()?;
-        self.switch_locked(false, false)
+        self.make_gen0(false, || self.switch_locked(false, false))
     }
 
-    /// Generation 0: the image as pulled, with your user, and base.list (its own packages).
-    fn make_gen0(&self) -> Res<()> {
+    /// Replace generation 0 only after the root, metadata, and any bootstrap index runs are ready.
+    fn make_gen0(&self, fetch_indexes: bool, finish: impl FnOnce() -> Res<()>) -> Res<()> {
         let g0 = self.gen_dir(0);
         fs::create_dir_all(&self.gens).map_err(es)?;
         let tmp = self.gens.join("0.tmp");
         self.ns_rm(&tmp)?;
-        let layers = self.pull_image(&self.env.image, &tmp)?;
+        let mut restore_failed = false;
+        let result = self.stage_gen0(&tmp, fetch_indexes).and_then(|count| {
+            if self.current() == Some(0) {
+                self.link_generation_bin()?;
+            }
+            let replacing = g0.exists();
+            if replacing {
+                exchange_paths(&tmp, &g0).map_err(es)?;
+            } else {
+                fs::rename(&tmp, &g0).map_err(es)?;
+            }
+            log!("generation 0 ready ({count} base packages)");
+            // A forced init needs the staged base at gen0 for its build. Retain the earlier
+            // root and its records until the new build commits its generation.
+            if let Err(e) = finish() {
+                if replacing && let Err(restore) = exchange_paths(&tmp, &g0) {
+                    restore_failed = true;
+                    return Err(format!("{e}; could not restore generation 0 from {}: {restore}", tmp.display()));
+                }
+                return Err(e);
+            }
+            Ok(())
+        });
+        if !restore_failed && let Err(e) = self.ns_rm(&tmp) {
+            log!("warning: {}: generation 0 staging cleanup failed: {e}", self.name);
+        }
+        result
+    }
+
+    fn stage_gen0(&self, tmp: &Path, fetch_indexes: bool) -> Res<usize> {
+        let layers = self.pull_image(&self.env.image, tmp)?;
         log!("preparing generation 0");
-        status(&mut self.ns_sh(PREPARE, &[&tmp])?)?;
+        status(&mut self.ns_sh(PREPARE, &[tmp])?)?;
         // Images may already use your ids (ubuntu ships user "ubuntu" at 1000): rename that entry.
         let i = self.ids.as_ref().ok_or("no /etc/subuid entry")?;
         status(
-            self.runner(true, &tmp)
+            self.runner(true, tmp)
                 .args(["sh", "-ec", USER_SETUP, "_", &i.user, &i.gid.to_string(), &i.uid.to_string()])
                 .arg(&self.user_home),
         )?;
         // Everything shipped in the base image is pinned manual, so autoremove never strips it.
-        let base: String = self.installed(true, &tmp)?.lines().filter_map(|l| l.split('\t').next()).collect::<Vec<_>>().join("\n");
-        let base_new = self.home.join("base.list.new");
-        fs::write(&base_new, format!("{base}\n")).map_err(es)?;
-        // The old generation 0 goes only once the new one is complete.
-        let old = self.gens.join("0.old");
-        self.ns_rm(&old)?;
-        if g0.exists() {
-            fs::rename(&g0, &old).map_err(es)?;
+        let base: String = self.installed(true, tmp)?.lines().filter_map(|l| l.split('\t').next()).collect::<Vec<_>>().join("\n");
+        if fetch_indexes {
+            self.fetch_indexes(tmp)?;
         }
-        fs::rename(&tmp, &g0).map_err(es)?;
-        fs::rename(&base_new, self.home.join("base.list")).map_err(es)?;
-        self.ns_rm(&old)?;
-        fs::write(self.home.join("image"), format!("{}\n{}\n", self.env.image, layers.join(" "))).map_err(es)?;
-        log!("generation 0 ready ({} base packages)", base.lines().count());
-        Ok(())
+        self.put(&tmp.join("gen.base"), &format!("{base}\n"))?;
+        self.put(&tmp.join("gen.image"), &format!("{}\n{}\n", self.env.image, layers.join(" ")))?;
+        self.build_bins(tmp)?;
+        Ok(base.lines().count())
     }
 
     /// Search-only: generation 0 and fresh package indexes, nothing installed or exported.
@@ -782,28 +1102,41 @@ impl<'a> Ctx<'a> {
         let _l = self.lock()?;
         self.validate_env()?;
         if force || !self.gen_dir(0).exists() {
-            self.make_gen0()?;
+            self.make_gen0(true, || Ok(()))?;
+        } else {
+            self.fetch_indexes(&self.gen_dir(0))?;
         }
-        log!("{}: fetching package indexes", self.name);
-        let mut c = self.runner(true, &self.gen_dir(0));
-        self.share_dirs(&mut c);
-        c.env("SOURCES", self.env.sources.join("\n"));
-        status(c.args(match self.env.backend.as_str() {
-            "apt" => ["bash", "-c", INDEX_APT],
-            "apk" => ["sh", "-c", INDEX_APK],
-            _ => ["bash", "-c", INDEX_PACMAN],
-        }))?;
-        if self.current().is_none() {
-            let cur_new = self.home.join("current.new");
-            let _ = fs::remove_file(&cur_new);
-            symlink("gens/0", &cur_new).and_then(|_| fs::rename(&cur_new, self.home.join("current"))).map_err(es)?;
+        let current = self.current();
+        if current.is_none() || (current == Some(0) && (!self.bins_prepared(0) || !self.has_generation_bin())) {
+            self.flip(0)?;
         }
         log!("{}: ready to search (grabbit search {}:NAME); add packages and sync to install", self.name, self.name);
         Ok(())
     }
 
+    fn fetch_indexes(&self, generation: &Path) -> Res<()> {
+        log!("{}: fetching package indexes", self.name);
+        let mut c = self.runner(true, generation);
+        self.share_dirs(&mut c);
+        c.env("SOURCES", self.env.sources.join("\n"));
+        status(c.args(match self.env.backend.as_str() {
+            "apt" => ["bash", "-c", INDEX_APT],
+            "apk" => ["sh", "-c", INDEX_APK],
+            "xbps" => ["sh", "-c", INDEX_XBPS],
+            "dnf" => ["bash", "-c", INDEX_DNF],
+            _ => ["bash", "-c", INDEX_PACMAN],
+        }))
+    }
+
+    fn gen0_record(&self, name: &str, legacy: &str) -> std::io::Result<String> {
+        match fs::read_to_string(self.gen_dir(0).join(name)) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => fs::read_to_string(self.home.join(legacy)),
+            result => result,
+        }
+    }
+
     fn check_image_unchanged(&self) -> Res<()> {
-        let rec = fs::read_to_string(self.home.join("image")).unwrap_or_default();
+        let rec = self.gen0_record("gen.image", "image").unwrap_or_default();
         match rec.lines().next() {
             Some(r) if !r.is_empty() && r != self.env.image => Err(format!(
                 "env {}: image changed from {r} to {}; generation 0 must be rebuilt: grabbit env {} init --force",
@@ -841,13 +1174,12 @@ impl<'a> Ctx<'a> {
 
         log!("{}: generation {n}: cloning generation {src}", self.name);
         self.ns_rm(&new)?;
-        // Hardlinked except what is written in place: etc, var, root (private copies) and the
-        // cyber.* metadata (written fresh below).
+        // Build in independent inodes. Reflinks share storage on filesystems that support them.
         status(self.ns()?.args(["bash", "-c", CLONE, "_"]).arg(self.gen_dir(src)).arg(&new))?;
         let fresh = r#"[ ! -L "$1/root" ] && rm -rf -- "$1/root/.kbinbox" && mkdir -p "$1/root/.kbinbox""#;
         status(&mut self.ns_sh(fresh, &[&new])?)
             .map_err(|_| format!("generation {src} has a symlinked /root; rebuild without --incremental"))?;
-        let base = fs::read_to_string(self.home.join("base.list")).map_err(|e| format!("base.list: {e}"))?;
+        let base = self.gen0_record("gen.base", "base.list").map_err(|e| format!("base.list: {e}"))?;
         // aur/ packages are built after the repo install (PACMAN_APPLY's AUR part)
         let (aur, repo): (Vec<&str>, Vec<&str>) = self.pkgs.iter().map(|p| p.kind().1).partition(|n| n.starts_with("aur/"));
         let packages: String = repo.iter().map(|n| format!("{n}\n")).collect();
@@ -868,17 +1200,20 @@ impl<'a> Ctx<'a> {
             .env("MINIMAL", if self.env.minimal { "1" } else { "0" })
             .env("RECOMMENDS", if self.env.recommends { "1" } else { "0" })
             .env("LOCALES", host_locales().join("\n"))
+            .env("EXTRAS", self.host_extras().join("\n"))
             .args(match self.env.backend.as_str() {
                 "apt" => vec!["bash".into(), "-c".into(), format!("{APPLY}\n{FIXUPS}\n{APT_TAIL}")],
                 // Alpine has no bash until this installs it
                 "apk" => vec!["sh".into(), "-c".into(), APK_BOOT.into(), "_".into(), format!("{APK_APPLY}\n{FIXUPS}")],
+                // Void's base image may have no bash either
+                "xbps" => vec!["sh".into(), "-c".into(), XBPS_BOOT.into(), "_".into(), format!("{XBPS_APPLY}\n{FIXUPS}")],
+                "dnf" => vec!["bash".into(), "-c".into(), format!("{DNF_APPLY}\n{FIXUPS}")],
                 _ => vec!["bash".into(), "-c".into(), format!("{AUR}\n{PACMAN_APPLY}\n{FIXUPS}")],
             });
         tee(apply, &logf)?;
 
         log!("{}: generation {n}: testcmds", self.name);
-        let smoke = conf_array(&conf, "smoke")?;
-        for t in &smoke {
+        for t in self.smoke_commands() {
             eprint!("  {t} ... ");
             let lf = OpenOptions::new().append(true).open(&logf).map_err(es)?;
             let ok = self
@@ -897,13 +1232,16 @@ impl<'a> Ctx<'a> {
 
         // Everything below still happens in N.tmp: a failure anywhere leaves no gens/N behind.
         let lock = self.installed(false, &new)?;
-        self.put(&new.join("cyber.lock"), &format!("{lock}\n"))?;
-        self.put(&new.join("cyber.conf"), &conf)?;
-        self.put(&new.join("cyber.date"), &format!("{}\n", run(Command::new("date").arg("-Is"))?))?;
+        self.put(&new.join("gen.lock"), &format!("{lock}\n"))?;
+        self.put(&new.join("gen.conf"), &conf)?;
+        self.put(&new.join("gen.date"), &format!("{}\n", run(Command::new("date").arg("-Is"))?))?;
         if if_changed && cur != 0 {
-            let read = |d: &Path, f: &str| fs::read_to_string(d.join(f)).ok().map(|t| conf_body(&t));
+            // extras follow whoever runs the build (cron has no WAYLAND_DISPLAY): never a change alone
+            let extras: BTreeSet<String> = self.host_extras().iter().filter_map(|l| l.split(' ').nth(1).map(String::from)).collect();
+            let no_extras = |t: String| t.lines().filter(|l| !extras.contains(l.split('\t').next().unwrap_or(""))).map(|l| format!("{l}\n")).collect::<String>();
+            let read = |d: &Path, f: &str| fs::read_to_string(d.join(f)).ok().map(|t| no_extras(conf_body(&t)));
             let same = |f: &str| read(&new, f).is_some_and(|a| read(&self.gen_dir(cur), f) == Some(a));
-            if same("cyber.lock") && same("cyber.conf") {
+            if same("gen.lock") && same("gen.conf") {
                 log!("{}: no package or config changes; generation {cur} stays current", self.name);
                 guard.report = false; // not a failure; the guard still removes N.tmp
                 let _ = fs::remove_file(&logf);
@@ -911,15 +1249,15 @@ impl<'a> Ctx<'a> {
             }
         }
         // Like nix-store --optimise: identical files across generations become one inode.
-        // etc, var, root and the cyber.* metadata stay private per generation. -t: install-time
+        // etc, var, root and the gen.* metadata stay private per generation. -t: install-time
         // files (Python bytecode) match in content but not mtime.
         log!("{}: generation {n}: deduplicating against generations 0 and {cur}", self.name);
         let re = regex_escape(&self.gens.display().to_string());
         let mut hl = self.ns()?;
         hl.args(["hardlink", "-t", "-q", "--exclude-subtree"])
-            .arg(format!("^{re}/[0-9]+(\\.tmp)?/(etc|var|root|home|tmp|run|proc|dev)$"))
+            .arg(format!("^{re}/[0-9]+(\\.tmp)?/(etc|var|root|home|tmp|run|proc|dev|gen\\.bin)$"))
             .arg("--exclude")
-            .arg(format!("^{re}/[0-9]+(\\.tmp)?/cyber\\.(lock|conf|date)$"))
+            .arg(format!("^{re}/[0-9]+(\\.tmp)?/gen\\.(lock|conf|date|runtime|base|image)$"))
             .arg(self.gen_dir(0));
         if cur != 0 {
             hl.arg(self.gen_dir(cur));
@@ -928,16 +1266,18 @@ impl<'a> Ctx<'a> {
             log!("warning: deduplication failed (generation still valid)");
         }
         self.build_bins(&new)?;
-        fs::rename(&new, self.gen_dir(n)).map_err(es)?;
+        let finished = self.gen_dir(n);
+        fs::rename(&new, &finished).map_err(es)?;
+        guard.new = finished;
+        self.flip(n)?;
         guard.ok = true;
         drop(guard);
-        if let (true, Ok(a), Ok(b)) = (cur != 0, fs::read_to_string(self.gen_dir(cur).join("cyber.lock")), fs::read_to_string(self.gen_dir(n).join("cyber.lock"))) {
+        if let (true, Ok(a), Ok(b)) = (cur != 0, fs::read_to_string(self.gen_dir(cur).join("gen.lock")), fs::read_to_string(self.gen_dir(n).join("gen.lock"))) {
             self.print_changes(&lock_changes(&a, &b));
         }
-        self.flip(n, true)?;
-        self.write_live_conf(&conf)?;
-        if self.env.auto_gc {
-            self.gc_locked(self.env.keep)?;
+        self.refresh_live_conf(&conf);
+        if self.env.auto_gc && let Err(e) = self.gc_locked(self.env.keep) {
+            log!("warning: {}: generation cleanup failed: {e}", self.name);
         }
         Ok(())
     }
@@ -978,7 +1318,7 @@ impl<'a> Ctx<'a> {
             None => self.prev_of(cur),
         };
         let tgt = tgt.filter(|t| self.gen_dir(*t).is_dir()).ok_or("no generation to roll back to")?;
-        self.flip(tgt, false)?;
+        self.flip(tgt)?;
         eprintln!("note: grabbit sync returns {} to what packages.yaml says; to stay here, change packages.yaml to match", self.name);
         Ok(())
     }
@@ -989,7 +1329,7 @@ impl<'a> Ctx<'a> {
         let before = self.current();
         let r = f();
         let Some(g) = self.current() else { return r };
-        let lock = fs::read_to_string(self.gen_dir(g).join("cyber.lock")).unwrap_or_default();
+        let lock = fs::read_to_string(self.gen_dir(g).join("gen.lock")).unwrap_or_default();
         let v: BTreeMap<&str, &str> = lock.lines().filter_map(|l| l.split_once('\t')).collect();
         let note = format!("({} {}, {} packages, {} with dependencies, generation {g})", self.env.backend, self.env.image, self.pkgs.len(), v.len());
         if before == Some(g) {
@@ -1012,9 +1352,9 @@ impl<'a> Ctx<'a> {
         println!("{}", ui::paint("1;4", format!("{:<4}  {:<16}  {:>8}", "GEN", "BUILT", "PACKAGES")));
         for g in self.gens() {
             let d = self.gen_dir(g);
-            // cyber.date is `date -Is`: 2026-12-20T14:26:29-05:00 -> 2026-12-20 14:26
-            let date = fs::read_to_string(d.join("cyber.date")).map_or(String::from("base image"), |s| s.trim().replacen('T', " ", 1).chars().take(16).collect());
-            let pkgs = fs::read_to_string(d.join("cyber.lock")).map_or("-".into(), |s| s.lines().count().to_string());
+            // gen.date is `date -Is`: 2026-12-20T14:26:29-05:00 -> 2026-12-20 14:26
+            let date = fs::read_to_string(d.join("gen.date")).map_or(String::from("base image"), |s| s.trim().replacen('T', " ", 1).chars().take(16).collect());
+            let pkgs = fs::read_to_string(d.join("gen.lock")).map_or("-".into(), |s| s.lines().count().to_string());
             let row = format!("{g:<4}  {date:<16}  {pkgs:>8}");
             match cur == Some(g) {
                 true => println!("{} {}", ui::paint("1;32", row), ui::green("← current")),
@@ -1032,15 +1372,15 @@ impl<'a> Ctx<'a> {
             None => self.prev_of(b).ok_or("no earlier generation")?,
         };
         let (da, db) = (self.gen_dir(a), self.gen_dir(b));
-        let (la, lb) = (fs::read_to_string(da.join("cyber.lock")), fs::read_to_string(db.join("cyber.lock")));
+        let (la, lb) = (fs::read_to_string(da.join("gen.lock")), fs::read_to_string(db.join("gen.lock")));
         let (Ok(la), Ok(lb)) = (la, lb) else { return Err("need two generations with lock files".into()) };
-        if da.join("cyber.conf").exists() && db.join("cyber.conf").exists() {
+        if da.join("gen.conf").exists() && db.join("gen.conf").exists() {
             println!("config {a} -> {b}:");
             let d = output(
                 Command::new("diff")
                     .args(["-u", "--label", &format!("gen {a}"), "--label", &format!("gen {b}")])
-                    .arg(da.join("cyber.conf"))
-                    .arg(db.join("cyber.conf")),
+                    .arg(da.join("gen.conf"))
+                    .arg(db.join("gen.conf")),
             );
             let changed: Vec<&str> = d.lines().skip(2).filter(|l| l.starts_with(['-', '+'])).collect();
             match changed.is_empty() {
@@ -1067,10 +1407,9 @@ impl<'a> Ctx<'a> {
     fn gc_locked(&self, keep: u32) -> Res<()> {
         let cur = self.current();
         let gens: Vec<u64> = self.gens().into_iter().filter(|g| *g > 0).collect();
-        let doomed = gens.len().saturating_sub(keep as usize);
-        for g in gens[..doomed].iter().filter(|g| Some(**g) != cur) {
+        for g in pruned_generations(&gens, keep, cur) {
             log!("{}: deleting generation {g}", self.name);
-            self.ns_rm(&self.gen_dir(*g))?;
+            self.ns_rm(&self.gen_dir(g))?;
         }
         status(&mut self.ns_sh(r#"rm -rf "$1"/*.tmp"#, &[&self.gens])?)?;
         // Logs of deleted generations go too; a failed build's log (newer than any generation) stays.
@@ -1084,7 +1423,7 @@ impl<'a> Ctx<'a> {
             }
         }
         let cache = self.home.join("cache");
-        let image = fs::read_to_string(self.home.join("image")).unwrap_or_default();
+        let image = self.gen0_record("gen.image", "image").unwrap_or_default();
         if !image.trim().is_empty() {
             let layers = image.lines().nth(1).unwrap_or("");
             for f in crate::read_dir(&cache) {
@@ -1101,17 +1440,23 @@ impl<'a> Ctx<'a> {
         }
         let mut wanted = BTreeSet::new();
         for g in self.gens() {
-            for l in fs::read_to_string(self.gen_dir(g).join("cyber.lock")).unwrap_or_default().lines() {
+            for l in fs::read_to_string(self.gen_dir(g).join("gen.lock")).unwrap_or_default().lines() {
                 if let Some((p, v)) = l.split_once('\t') {
                     wanted.insert(match self.env.backend.as_str() {
                         "apt" => format!("{p}_{}_", v.replace(':', "%3a")),
-                        "apk" => format!("{p}-{v}."),
+                        "apk" | "xbps" => format!("{p}-{v}."),
+                        "dnf" => format!("{p}-{v}.rpm"),
                         _ => format!("{p}-{v}-"),
                     });
                 }
             }
         }
-        let unused: Vec<PathBuf> = crate::read_dir(&self.cache_dir())
+        // dnf keeps packages per repository: <repo>/packages/*.rpm
+        let cached = match self.env.backend.as_str() {
+            "dnf" => crate::read_dir(&self.cache_dir()).into_iter().flat_map(|d| crate::read_dir(&d.join("packages"))).collect(),
+            _ => crate::read_dir(&self.cache_dir()),
+        };
+        let unused: Vec<PathBuf> = cached
             .into_iter()
             .filter(|f| {
                 let name = f.file_name().unwrap().to_string_lossy();
@@ -1119,6 +1464,9 @@ impl<'a> Ctx<'a> {
                     "apt" => name.ends_with(".deb") && !wanted.contains(&deb_prefix(&name)),
                     // name-version.hash.apk; the indexes (APKINDEX.*) live here too and are kept
                     "apk" => name.ends_with(".apk") && !wanted.iter().any(|w| name.starts_with(w.as_str())),
+                    // name-1.2_1.x86_64.xbps and its .sig2
+                    "xbps" => (name.ends_with(".xbps") || name.ends_with(".xbps.sig2")) && !wanted.iter().any(|w| name.starts_with(w.as_str())),
+                    "dnf" => name.ends_with(".rpm") && !wanted.contains(name.as_ref()),
                     _ => name.contains(".pkg.tar") && !wanted.contains(&pkg_prefix(&name)),
                 }
             })
@@ -1149,6 +1497,16 @@ impl<'a> Ctx<'a> {
                 .lines()
                 .filter_map(|l| l.split_once(") Installing ").map(|(_, r)| format!("Inst {r}\n")))
                 .collect(),
+            // "name-1.2_1 install x86_64 https://repo..."
+            "xbps" => run(c.args(["xbps-install", "-n", "--"]).args(pkgs))?
+                .lines()
+                .filter_map(|l| {
+                    let mut w = l.split_whitespace();
+                    let (pkgver, action) = (w.next()?, w.next()?);
+                    (action == "install").then(|| format!("Inst {}\n", xbps_split(pkgver).map_or(pkgver, |(n, _)| n)))
+                })
+                .collect(),
+            "dnf" => dnf_plan(&output(c.args(["dnf", "install", "--assumeno", "-C", "--setopt=install_weak_deps=False", "--"]).args(pkgs))),
             _ => run(c.args(["pacman", "-Sp", "--needed", "--noconfirm", "--print-format", "Inst %n", "--"]).args(pkgs))?,
         };
         let new: Vec<&str> = out.lines().filter_map(|l| l.strip_prefix("Inst ")?.split_whitespace().next()).collect();
@@ -1177,6 +1535,24 @@ impl<'a> Ctx<'a> {
                     let (nv, d) = l.split_once(" - ")?;
                     let (n, v) = apk_split(nv)?;
                     Some((n.to_string(), v.to_string(), d.to_string()))
+                })
+                .collect(),
+            // "[*] name-1.2_1   description"
+            "xbps" => output(c.args(["xbps-query", "-Rs", q]))
+                .lines()
+                .filter_map(|l| {
+                    let rest = l.split_once("] ")?.1.trim_start();
+                    let (nv, d) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
+                    let (n, v) = xbps_split(nv)?;
+                    Some((n.to_string(), v.to_string(), d.trim().to_string()))
+                })
+                .collect(),
+            // names only: dnf's search output is meant for people
+            "dnf" => output(c.args(["dnf", "repoquery", "-C", "--qf", "%{name}\\t%{version}-%{release}\\t%{summary}\\n", &format!("*{q}*")]))
+                .lines()
+                .filter_map(|l| {
+                    let mut f = l.splitn(3, '\t');
+                    Some((f.next()?.to_string(), f.next()?.to_string(), f.next().unwrap_or("").to_string()))
                 })
                 .collect(),
             // "repo/name version [installed]" then an indented description line
@@ -1250,6 +1626,13 @@ impl<'a> Ctx<'a> {
                         .last()
                         .and_then(apk_split)
                         .map_or(String::new(), |(n, _)| n.to_string()),
+                    // "name-1.2_1: /usr/bin/x (regular file)"
+                    "xbps" => output(self.runner(false, &d).args(["xbps-query", "-o", &hit]))
+                        .split(':')
+                        .next()
+                        .and_then(xbps_split)
+                        .map_or(String::new(), |(n, _)| n.to_string()),
+                    "dnf" => output(self.runner(false, &d).args(["rpm", "-qf", "--qf", "%{NAME}\\n", &hit])),
                     _ => output(self.runner(false, &d).args(["pacman", "-Qqo", &hit])),
                 };
                 match owner.lines().next().and_then(|l| l.split(':').next()).filter(|p| !p.is_empty()) {
@@ -1264,6 +1647,20 @@ impl<'a> Ctx<'a> {
         }
         if self.apk() {
             return self.search_cmd_provides(q);
+        }
+        if self.env.backend == "xbps" {
+            // xbps-query -Ro reads every package's remote file list: minutes per query
+            let hits = self.search_pkgs(q)?;
+            if hits.is_empty() {
+                return Err(format!("no package in the {} repositories is named like {q}", self.name));
+            }
+            println!("xbps has no command index; packages named like {q}:");
+            hits.iter().take(20).for_each(|(n, _, d)| println!("  {n:<24} {d}"));
+            println!("add one under {}: packages: (size first: grabbit env {} plan PKG), then: grabbit sync", self.name, self.name);
+            return Ok(());
+        }
+        if self.env.backend == "dnf" {
+            return self.search_repo_files(q);
         }
         if !self.apt() {
             return self.search_files(q);
@@ -1311,15 +1708,20 @@ impl<'a> Ctx<'a> {
         self.home.join(match self.env.backend.as_str() {
             "apt" => "cache/apt",
             "apk" => "cache/apk",
+            "xbps" => "cache/xbps",
+            "dnf" => "cache/dnf",
             _ => "cache/pacman",
         })
     }
 
-    /// apk keeps its indexes beside the packages, in the cache dir.
+    /// apk keeps its indexes beside the packages, in the cache dir; so does dnf. xbps keeps
+    /// them beside its package database, which is the generation's own: never shared.
     fn lists_dir(&self) -> PathBuf {
         self.home.join(match self.env.backend.as_str() {
             "apt" => "cache/lists",
             "apk" => "cache/apk",
+            "xbps" => "cache/xbps",
+            "dnf" => "cache/dnf",
             _ => "cache/pacman-sync",
         })
     }
@@ -1330,6 +1732,8 @@ impl<'a> Ctx<'a> {
         c.env("GRABBIT_PKG_CACHE", self.cache_dir()).env("GRABBIT_PKG_LISTS", self.lists_dir());
         match self.env.backend.as_str() {
             "apk" => c.env("GRABBIT_CACHE_AT", "/var/cache/apk").env("GRABBIT_LISTS_AT", "/var/cache/apk"),
+            "xbps" => c.env("GRABBIT_CACHE_AT", "/var/cache/xbps").env("GRABBIT_LISTS_AT", "/var/cache/xbps"),
+            "dnf" => c.env("GRABBIT_CACHE_AT", "/var/cache/libdnf5").env("GRABBIT_LISTS_AT", "/var/cache/libdnf5"),
             "pacman" => c.env("GRABBIT_CACHE_AT", "/var/cache/pacman/pkg").env("GRABBIT_LISTS_AT", "/var/lib/pacman/sync"),
             _ => c,
         };
@@ -1350,6 +1754,32 @@ impl<'a> Ctx<'a> {
             false => println!("packages with a command named {q}:"),
             true => {
                 hit = find(&format!("cmd:*{q}*"));
+                if hit.is_empty() {
+                    return Err(format!("no package in the {} repositories has a command matching {q}", self.name));
+                }
+                println!("no command named {q} exactly; packages with a command containing it:");
+            }
+        }
+        hit.iter().take(40).for_each(|p| println!("  {p}"));
+        println!("add one under {}: packages: (size first: grabbit env {} plan PKG), then: grabbit sync", self.name, self.name);
+        Ok(())
+    }
+
+    /// dnf: which packages in the repositories ship a command matching q (the filelists each
+    /// build caches).
+    fn search_repo_files(&self, q: &str) -> Res<()> {
+        let cur = self.current().ok_or("no current generation")?;
+        let find = |pat: &str| -> BTreeSet<String> {
+            let mut c = self.runner(false, &self.gen_dir(cur));
+            self.share_dirs(&mut c);
+            let args = ["dnf", "repoquery", "-C", "--setopt=optional_metadata_types=filelists", "--qf", "%{name}\\n", "--whatprovides", pat];
+            output(c.args(args)).lines().filter(|l| !l.is_empty()).map(String::from).collect()
+        };
+        let mut hit = find(&format!("/usr/bin/{q}"));
+        match hit.is_empty() {
+            false => println!("packages with a command named {q}:"),
+            true => {
+                hit = find(&format!("/usr/bin/*{q}*"));
                 if hit.is_empty() {
                     return Err(format!("no package in the {} repositories has a command matching {q}", self.name));
                 }
@@ -1484,7 +1914,7 @@ impl<'a> Ctx<'a> {
         self.check_image_unchanged()?;
         log!("{}: checking {} upstream", self.name, self.env.image);
         let (want, _) = self.image_layers(&self.env.image)?;
-        let have = fs::read_to_string(self.home.join("image")).unwrap_or_default();
+        let have = self.gen0_record("gen.image", "image").unwrap_or_default();
         match have.lines().nth(1).filter(|l| !l.is_empty()) {
             None => log!("no record of generation 0's image; skipping that check (init --force records it)"),
             Some(h) if h != want.join(" ") => {
@@ -1498,7 +1928,7 @@ impl<'a> Ctx<'a> {
 
     /// For `grabbit check`: has the base image moved upstream? (apt updates show on update.)
     pub fn check(&self) -> Res<Option<String>> {
-        let have = fs::read_to_string(self.home.join("image")).unwrap_or_default();
+        let have = self.gen0_record("gen.image", "image").unwrap_or_default();
         if !self.gen_dir(0).exists() {
             return Ok(Some(format!("env {}: not initialised", self.name)));
         }
@@ -1512,22 +1942,96 @@ impl<'a> Ctx<'a> {
     pub fn sync(&self) -> Res<()> {
         let _l = self.lock()?;
         self.validate()?;
-        if !self.gen_dir(0).exists() {
-            return self.init_locked(false);
-        }
         let conf = self.render();
-        let built = |g: u64| fs::read_to_string(self.gen_dir(g).join("cyber.conf")).ok().map(|c| conf_body(&c));
-        let want = Some(conf_body(&conf));
-        if self.current().and_then(built) != want {
-            // After a rollback, the newer generation still matches: go back to it, don't rebuild.
-            let same = self.gens().into_iter().rev().find(|g| built(*g) == want);
-            match same {
-                Some(g) => self.flip(g, false)?,
-                None => self.switch_locked(false, false)?,
+        match self.sync_action(&conf) {
+            SyncAction::Init => return self.init_locked(false),
+            SyncAction::Build => self.switch_locked(false, false)?,
+            SyncAction::Activate(g) | SyncAction::RefreshExports(g) => self.flip(g)?,
+            SyncAction::Unchanged => {}
+        }
+        self.refresh_live_conf(&conf);
+        Ok(())
+    }
+
+    fn sync_action(&self, conf: &str) -> SyncAction {
+        if !self.gen_dir(0).exists() {
+            return SyncAction::Init;
+        }
+        let want = conf_body(conf);
+        let matches = |g: u64| fs::read_to_string(self.gen_dir(g).join("gen.conf")).is_ok_and(|c| conf_body(&c) == want);
+        if let Some(g) = self.current().filter(|g| matches(*g)) {
+            return if self.bins_prepared(g) && self.has_generation_bin() {
+                SyncAction::Unchanged
+            } else {
+                SyncAction::RefreshExports(g)
+            };
+        }
+        // Reuse a generation that already matches the manifest, including after rollback.
+        self.gens().into_iter().rfind(|g| matches(*g)).map_or(SyncAction::Build, SyncAction::Activate)
+    }
+
+    /// Describe the environment part of sync without running programs in the generation.
+    pub fn preview_sync(&self) -> Res<(Vec<String>, Option<PathBuf>)> {
+        self.validate()?;
+        let conf = self.render();
+        let action = self.sync_action(&conf);
+        let exports = match action {
+            SyncAction::Activate(g) | SyncAction::RefreshExports(g) if self.bins_prepared(g) => Some(self.gen_dir(g).join(GENERATION_BIN)),
+            SyncAction::Unchanged => Some(self.bin_dir()),
+            _ => None,
+        };
+        let summary = match action {
+            SyncAction::Init => format!("initialize from {} and build (no base generation)", self.env.image),
+            SyncAction::Build => {
+                self.check_image_unchanged()?;
+                format!("rebuild ({})", self.rebuild_reason(&conf))
+            }
+            SyncAction::Activate(g) => format!("activate existing generation {g} and refresh its command links (configuration matches)"),
+            SyncAction::RefreshExports(g) => format!("refresh command links for generation {g} (export metadata needs updating)"),
+            SyncAction::Unchanged => "keep current generation (configuration matches)".into(),
+        };
+        let mut lines = vec![summary];
+        if self.env.auto_gc && matches!(action, SyncAction::Init | SyncAction::Build) {
+            let gens: Vec<_> = self.gens().into_iter().filter(|&g| g > 0).collect();
+            // The new active generation occupies one retention slot and is always protected.
+            let doomed = pruned_generations(&gens, self.env.keep.saturating_sub(1), None).map(|g| g.to_string()).collect::<Vec<_>>();
+            if !doomed.is_empty() {
+                lines.push(format!("remove old generations after successful build: {}", doomed.join(", ")));
             }
         }
-        self.write_live_conf(&conf)
+        if !fs::read_to_string(&self.live_conf).is_ok_and(|live| live == conf) {
+            lines.push("refresh live.conf snapshot".into());
+        }
+        Ok((lines, exports))
     }
+
+    fn rebuild_reason(&self, conf: &str) -> String {
+        let Some(current) = self.current() else { return "no active generation".into() };
+        let Ok(old) = fs::read_to_string(self.gen_dir(current).join("gen.conf")) else {
+            return format!("generation {current} has no readable build configuration");
+        };
+        let fields = parse_config(&conf_body(&old)).and_then(|old| {
+            let new = parse_config(&conf_body(conf))?;
+            Ok(old.keys().chain(new.keys()).filter(|key| old.get(*key) != new.get(*key)).cloned().collect::<BTreeSet<_>>())
+        });
+        match fields {
+            Ok(fields) if !fields.is_empty() => format!("generation {current} differs in {}", fields.into_iter().collect::<Vec<_>>().join(", ")),
+            _ => format!("generation {current} has a different build configuration"),
+        }
+    }
+}
+
+enum SyncAction {
+    Init,
+    Build,
+    Activate(u64),
+    RefreshExports(u64),
+    Unchanged,
+}
+
+fn pruned_generations(gens: &[u64], keep: u32, current: Option<u64>) -> impl Iterator<Item = u64> + '_ {
+    let doomed = gens.len().saturating_sub(keep as usize);
+    gens[..doomed].iter().copied().filter(move |g| Some(*g) != current)
 }
 
 /// Removes a failed build's N.tmp and bin.new, also on an early return.
@@ -1553,20 +2057,20 @@ impl Drop for SwitchGuard<'_> {
     }
 }
 
-/// A config without its comment lines: rewording the header must not trigger a rebuild.
-/// The config without comments and without `locales=()`: the host's locales come from
+/// The config without comments (rewording the header must not rebuild) and without `locales=()`
+/// and `extras=()`: the host's locales come from
 /// whatever shell runs sync (cron, ssh), so they never trigger a rebuild on their own. A
 /// changed locale lands with the next build; until then the runner uses C.UTF-8.
 fn conf_body(s: &str) -> String {
-    let mut in_locales = false;
+    let mut in_host = false;
     s.lines()
         .filter(|l| {
-            if *l == "locales=(" {
-                in_locales = true;
+            if *l == "locales=(" || *l == "extras=(" {
+                in_host = true;
             }
-            let keep = !in_locales && !l.starts_with('#');
-            if in_locales && *l == ")" {
-                in_locales = false;
+            let keep = !in_host && !l.starts_with('#');
+            if in_host && *l == ")" {
+                in_host = false;
             }
             keep
         })
@@ -1574,28 +2078,63 @@ fn conf_body(s: &str) -> String {
         .collect()
 }
 
-/// `name[:tag]` on Docker Hub -> (repository, tag); official images live in library/.
-fn image_ref(image: &str) -> Res<(String, String)> {
+const DOCKER_HUB: &str = "registry-1.docker.io";
+
+fn registry_name(host: &str) -> &str {
+    if host == DOCKER_HUB { "Docker Hub" } else { host }
+}
+
+/// `[registry/]name[:tag]` -> (registry host, repository, tag). Without a registry it is Docker
+/// Hub, whose official images live in library/; a first part with a dot or colon is a registry
+/// (ghcr.io/void-linux/void-glibc).
+fn image_ref(image: &str) -> Res<(String, String, String)> {
     if image.contains('@') {
         return Err(format!("image={image}: digests are not supported, use name[:tag]"));
     }
-    let first = image.split('/').next().unwrap_or("");
-    if first != image && first.contains(['.', ':']) {
-        return Err(format!("image={image}: only Docker Hub images are supported"));
+    let ok = |c: char| c.is_ascii_alphanumeric() || "._-/:".contains(c);
+    if image.is_empty() || image.starts_with(['/', '-', '.']) || !image.chars().all(ok) || image.split('/').any(|p| p.is_empty() || p == "..") {
+        return Err(format!("image={image}: not [registry/]name[:tag]"));
     }
-    let last = image.rsplit('/').next().unwrap_or(image);
-    let (name, tag) = match last.split_once(':') {
-        Some((_, t)) => (&image[..image.len() - t.len() - 1], t),
-        None => (image, "latest"),
+    let (host, rest) = match image.split_once('/') {
+        Some((first, rest)) if first.contains(['.', ':']) => (first.to_string(), rest),
+        _ => (DOCKER_HUB.to_string(), image),
     };
-    let repo = if name.contains('/') { name.to_string() } else { format!("library/{name}") };
-    Ok((repo, tag.to_string()))
+    let last = rest.rsplit('/').next().unwrap_or(rest);
+    let (name, tag) = match last.split_once(':') {
+        Some((_, t)) => (&rest[..rest.len() - t.len() - 1], t),
+        None => (rest, "latest"),
+    };
+    if name.contains(':') || name.is_empty() || tag.is_empty() {
+        return Err(format!("image={image}: not [registry/]name[:tag]"));
+    }
+    let repo = if host == DOCKER_HUB && !name.contains('/') { format!("library/{name}") } else { name.to_string() };
+    Ok((host, repo, tag.to_string()))
 }
 
-fn hub_token(repo: &str) -> Res<String> {
-    let url = format!("https://auth.docker.io/token?service=registry.docker.io&scope=repository:{repo}:pull");
-    let v = crate::json(&url).map_err(|e| format!("cannot reach Docker Hub: {e}"))?;
-    crate::text(&v["token"], "Docker Hub token")
+/// An anonymous pull token. Docker Hub's endpoint is known; any other registry names its
+/// own in the WWW-Authenticate challenge of /v2/ (none: it needs no token).
+fn hub_token(host: &str, repo: &str) -> Res<String> {
+    if host == DOCKER_HUB {
+        let url = format!("https://auth.docker.io/token?service=registry.docker.io&scope=repository:{repo}:pull");
+        let v = crate::json(&url).map_err(|e| format!("cannot reach Docker Hub: {e}"))?;
+        return crate::text(&v["token"], "Docker Hub token");
+    }
+    // a GET: ghcr.io answers HEAD with 200 and no challenge
+    let head = Command::new("curl").args(["-sS", "-D", "-", "-o", "/dev/null", "-A", "grabbit", &format!("https://{host}/v2/")]).stdin(Stdio::null()).output().map_err(es)?;
+    let head = String::from_utf8_lossy(&head.stdout).into_owned();
+    let Some(challenge) = head.lines().find_map(|l| l.split_once(':').filter(|(k, _)| k.eq_ignore_ascii_case("www-authenticate")).map(|(_, v)| v.trim().to_string())) else {
+        return Ok(String::new());
+    };
+    // Bearer realm="https://ghcr.io/token",service="ghcr.io",scope="..."
+    let field = |k: &str| {
+        let pat = format!("{k}=\"");
+        let rest = &challenge[challenge.find(&pat)? + pat.len()..];
+        Some(rest[..rest.find('"')?].to_string())
+    };
+    let realm = field("realm").filter(|r| r.starts_with("https://")).ok_or(format!("{host}: no token service in its challenge"))?;
+    let service = field("service").map(|s| format!("service={s}&")).unwrap_or_default();
+    let v = crate::json(&format!("{realm}?{service}scope=repository:{repo}:pull")).map_err(|e| format!("cannot reach {host}: {e}"))?;
+    crate::text(&v["token"], "registry token").or_else(|_| crate::text(&v["access_token"], "registry token"))
 }
 
 fn hub_json(url: &str, tok: &str) -> Res<Value> {
@@ -1612,7 +2151,7 @@ fn desktop_cmd(text: &str) -> Option<String> {
         return None;
     }
     let exec = entry.iter().find_map(|l| l.strip_prefix("Exec="))?;
-    let first = exec.split_whitespace().next()?.trim_matches('"');
+    let (first, _) = desktop_exec(exec)?;
     let cmd = first.rsplit('/').next()?.to_string();
     (!cmd.is_empty()).then_some(cmd)
 }
@@ -1631,30 +2170,92 @@ fn desktop_section(text: &str) -> Vec<&str> {
         .collect()
 }
 
-/// Point each Exec (actions included) whose program is exported at `bin`/<cmd>, drop TryExec,
-/// and resolve Icon with `icon`.
+fn desktop_exec(exec: &str) -> Option<(&str, &str)> {
+    let exec = exec.trim_start();
+    if let Some(quoted) = exec.strip_prefix('"') {
+        let (path, rest) = quoted.split_once('"')?;
+        return (rest.is_empty() || rest.starts_with(char::is_whitespace)).then_some((path, rest.trim_start()));
+    }
+    let end = exec.find(char::is_whitespace).unwrap_or(exec.len());
+    (end > 0).then_some((&exec[..end], exec[end..].trim_start()))
+}
+
+pub fn desktop_exec_path(path: &Path) -> String {
+    let path = path.to_string_lossy().replace('%', "%%");
+    if !path.contains(|c: char| c.is_whitespace() || "\"'\\><~|`$&;*?#()".contains(c)) {
+        return path;
+    }
+    let mut out = String::from("\"");
+    for c in path.chars() {
+        match c {
+            '\\' => out.push_str(r"\\\\"),
+            '"' | '$' | '`' => {
+                out.push_str(r"\\");
+                out.push(c);
+            }
+            '\n' => out.push_str(r"\n"),
+            '\r' => out.push_str(r"\r"),
+            '\t' => out.push_str(r"\t"),
+            _ => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Import display fields and only commands routed through the environment's exported bin.
 fn rewrite_desktop(text: &str, bin: &Path, exported: &BTreeSet<String>, icon: impl Fn(&str) -> Option<String>) -> String {
-    let mut out = String::new();
-    for l in text.lines() {
-        if l.starts_with("TryExec=") {
-            continue;
+    let fields = |lines: &[&str], out: &mut String| -> Option<()> {
+        let (cmd, args) = desktop_exec(lines.iter().find_map(|l| l.strip_prefix("Exec="))?)?;
+        let cmd = cmd.rsplit('/').next()?;
+        if !exported.contains(cmd) {
+            return None;
         }
-        if let Some(exec) = l.strip_prefix("Exec=") {
-            let cmd = desktop_cmd(&format!("[Desktop Entry]\n{l}")).filter(|c| exported.contains(c));
-            if let Some(cmd) = cmd {
-                let rest = exec.trim_start().split_once(char::is_whitespace).map_or("", |(_, r)| r);
-                out += &format!("Exec={}{}{rest}\n", bin.join(cmd).display(), if rest.is_empty() { "" } else { " " });
-                continue;
+        out.push_str(&format!("Exec={}{}{args}\n", desktop_exec_path(&bin.join(cmd)), if args.is_empty() { "" } else { " " }));
+        for line in lines {
+            let Some((key, value)) = line.split_once('=') else { continue };
+            match key.split('[').next().unwrap() {
+                "Icon" => out.push_str(&format!("Icon={}\n", icon(value.trim()).unwrap_or_else(|| value.to_string()))),
+                "Type" | "Version" | "Name" | "GenericName" | "Comment" | "Keywords" | "Categories" | "MimeType" | "Terminal" | "StartupNotify"
+                | "StartupWMClass" | "NoDisplay" | "Hidden" | "OnlyShowIn" | "NotShowIn" | "PrefersNonDefaultGPU" => {
+                    out.push_str(line);
+                    out.push('\n');
+                }
+                _ => {}
             }
         }
-        if let Some(name) = l.strip_prefix("Icon=") {
-            match icon(name.trim()) {
-                Some(p) => out += &format!("Icon={p}\n"),
-                None => out += &format!("{l}\n"),
-            }
+        Some(())
+    };
+    let main = desktop_section(text);
+    let mut out = String::from("[Desktop Entry]\n");
+    if fields(&main, &mut out).is_none() {
+        return String::new();
+    }
+    let requested = main.iter().find_map(|l| l.strip_prefix("Actions=")).unwrap_or("").split(';').collect::<BTreeSet<_>>();
+    let lines: Vec<_> = text.lines().collect();
+    let mut actions = BTreeMap::new();
+    for (i, line) in lines.iter().enumerate() {
+        let Some(action) = line.strip_prefix("[Desktop Action ").and_then(|s| s.strip_suffix(']')) else { continue };
+        if !requested.contains(action) || !safe_cmd(action) {
             continue;
         }
-        out += &format!("{l}\n");
+        let end = lines[i + 1..].iter().position(|l| l.starts_with('[')).map_or(lines.len(), |n| i + 1 + n);
+        let mut content = format!("[Desktop Action {action}]\n");
+        if fields(&lines[i + 1..end], &mut content).is_some() {
+            actions.insert(action, content);
+        }
+    }
+    if !actions.is_empty() {
+        out.push_str("Actions=");
+        for action in actions.keys() {
+            out.push_str(action);
+            out.push(';');
+        }
+        out.push('\n');
+        for action in actions.values() {
+            out.push('\n');
+            out.push_str(action);
+        }
     }
     out
 }
@@ -1724,6 +2325,7 @@ fn pkg_name<'s>(backend: &str, spec: &'s str) -> &'s str {
     match backend {
         "apt" => spec.split(['=', '/']).next().unwrap_or(spec),
         "apk" => spec.split(['=', '<', '>', '~']).next().unwrap_or(spec),
+        "xbps" | "dnf" => spec,
         _ => spec.rsplit('/').next().unwrap_or(spec),
     }
 }
@@ -1733,6 +2335,29 @@ fn apk_split(nv: &str) -> Option<(&str, &str)> {
     let r = nv.rfind("-r").filter(|&i| nv[i + 2..].chars().all(|c| c.is_ascii_digit()) && i + 2 < nv.len())?;
     let v = nv[..r].rfind('-')?;
     Some((&nv[..v], &nv[v + 1..]))
+}
+
+/// xbps's `name-1.2.3_1` -> (`name`, `1.2.3_1`): the version is after the last dash.
+fn xbps_split(nv: &str) -> Option<(&str, &str)> {
+    let (n, v) = nv.rsplit_once('-')?;
+    (!n.is_empty() && v.contains('_')).then_some((n, v))
+}
+
+/// The packages a `dnf install --assumeno` transaction table would install: the first word of
+/// each indented row under an `Installing...:` heading.
+fn dnf_plan(out: &str) -> String {
+    let mut on = false;
+    let mut v = String::new();
+    for l in out.lines().filter(|l| !l.trim().is_empty()) {
+        if !l.starts_with(' ') {
+            on = l.starts_with("Installing");
+            continue;
+        }
+        if on && let Some(n) = l.split_whitespace().next() {
+            v += &format!("Inst {n}\n");
+        }
+    }
+    v
 }
 
 fn bin_name(path: &str) -> Option<&str> {
@@ -1795,11 +2420,97 @@ fn diff_locks(a: &str, b: &str) -> Vec<String> {
     lock_changes(a, b).into_iter().map(|(k, va, vb)| format!("  {k:<40} {va} -> {vb}")).collect()
 }
 
-/// One array from a config this module rendered (bash, one single-quoted item per line).
-fn conf_array(conf: &str, name: &str) -> Res<Vec<String>> {
-    let script = format!("{name}=(); . /dev/stdin; printf '%s\\0' \"${{{name}[@]}}\"");
-    let out = run_with_input(Command::new("bash").args(["-c", &script]), Some(conf))?;
-    Ok(out.split('\0').filter(|s| !s.is_empty()).map(String::from).collect())
+/// Read literal assignments in generation configs, including older inline arrays.
+/// No expansion, commands, substitutions, or shell process is involved.
+fn parse_config(conf: &str) -> Res<BTreeMap<String, Vec<String>>> {
+    type Chars<'a> = std::iter::Peekable<std::str::Chars<'a>>;
+
+    fn trivia(chars: &mut Chars<'_>) {
+        loop {
+            while chars.peek().is_some_and(|c| c.is_whitespace()) {
+                chars.next();
+            }
+            if chars.peek() != Some(&'#') {
+                break;
+            }
+            for c in chars.by_ref() {
+                if c == '\n' {
+                    break;
+                }
+            }
+        }
+    }
+
+    fn word(chars: &mut Chars<'_>) -> Res<String> {
+        let mut value = String::new();
+        while let Some(&c) = chars.peek() {
+            if c.is_whitespace() || c == ')' {
+                break;
+            }
+            chars.next();
+            match c {
+                '\'' | '"' => loop {
+                    match chars.next().ok_or("unterminated quote")? {
+                        end if end == c => break,
+                        '\\' if c == '"' && chars.peek().is_some_and(|c| "\\\"`$\n".contains(*c)) => {
+                            let escaped = chars.next().unwrap();
+                            if escaped != '\n' {
+                                value.push(escaped);
+                            }
+                        }
+                        '$' | '`' if c == '"' => return Err("expected a literal value".into()),
+                        ch => value.push(ch),
+                    }
+                },
+                '\\' => {
+                    let escaped = chars.next().ok_or("unfinished escape")?;
+                    if escaped != '\n' {
+                        value.push(escaped);
+                    }
+                }
+                '$' | '`' | '(' | ';' | '<' | '>' | '|' | '&' => return Err("expected a literal value".into()),
+                _ => value.push(c),
+            }
+        }
+        Ok(value)
+    }
+
+    let mut chars = conf.chars().peekable();
+    let mut settings = BTreeMap::new();
+    loop {
+        trivia(&mut chars);
+        if chars.peek().is_none() {
+            return Ok(settings);
+        }
+        let mut key = String::new();
+        while chars.peek().is_some_and(|c| c.is_ascii_alphanumeric() || *c == '_') {
+            key.push(chars.next().unwrap());
+        }
+        if key.is_empty() || chars.next() != Some('=') {
+            return Err("expected a literal setting assignment".into());
+        }
+        let values = if chars.next_if_eq(&'(').is_some() {
+            let mut words = Vec::new();
+            loop {
+                trivia(&mut chars);
+                match chars.peek() {
+                    Some(')') => {
+                        chars.next();
+                        break words;
+                    }
+                    None => return Err(format!("{key}: unterminated array")),
+                    _ => words.push(word(&mut chars)?),
+                }
+            }
+        } else {
+            vec![word(&mut chars)?]
+        };
+        while chars.next_if(|c| matches!(c, ' ' | '\t' | '\r')).is_some() {}
+        if chars.peek().is_some_and(|c| *c != '\n' && *c != '#') {
+            return Err(format!("{key}: expected end of assignment"));
+        }
+        settings.insert(key, values);
+    }
 }
 
 fn regex_escape(s: &str) -> String {
@@ -1811,11 +2522,15 @@ fn regex_escape(s: &str) -> String {
 fn ns_cmd(ids: Option<&Ids>) -> Res<Command> {
     let i = ids.ok_or("no usable /etc/subuid and /etc/subgid entries for you")?;
     let mut c = Command::new("unshare");
-    c.arg("--user")
-        .arg(format!("--map-users=0:{}:{}", i.su, i.uid))
-        .arg(format!("--map-users={0}:{0}:1", i.uid))
+    c.arg("--user");
+    if i.uid > 0 {
+        c.arg(format!("--map-users=0:{}:{}", i.su, i.uid));
+    }
+    if i.gid > 0 {
+        c.arg(format!("--map-groups=0:{}:{}", i.sg, i.gid));
+    }
+    c.arg(format!("--map-users={0}:{0}:1", i.uid))
         .arg(format!("--map-users={}:{}:{}", i.uid + 1, i.su + i.uid + 1, i.sc - i.uid - 1))
-        .arg(format!("--map-groups=0:{}:{}", i.sg, i.gid))
         .arg(format!("--map-groups={0}:{0}:1", i.gid))
         .arg(format!("--map-groups={}:{}:{}", i.gid + 1, i.sg + i.gid + 1, i.gc - i.gid - 1))
         .args(["--setuid", "0", "--setgid", "0"]);
@@ -1879,7 +2594,9 @@ fn tee(mut cmd: Command, log: &Path) -> Res<()> {
 /// Lines worth showing from an apt or pacman run: totals, warnings and errors.
 fn summary_line(l: &str) -> bool {
     let l = l.trim_start();
-    ["Need to get ", "Fetched ", "Total Download Size", "Total Installed Size", "E: ", "W: ", "error: "].iter().any(|p| l.starts_with(p))
+    ["Need to get ", "Fetched ", "Total Download Size", "Total Installed Size", "E: ", "W: ", "error: ", "Total size of inbound packages", "Size to download", "ERROR: ", "Error: "]
+        .iter()
+        .any(|p| l.starts_with(p))
         || (l.contains(" upgraded, ") && l.contains(" newly installed"))
 }
 
@@ -1920,18 +2637,20 @@ g=$(getent group "$2" | cut -d: -f1)
 if getent group "$1" >/dev/null; then :
 elif [ -n "$g" ]; then groupmod -n "$1" "$g"
 elif command -v groupadd >/dev/null; then groupadd -g "$2" "$1"
-else addgroup -g "$2" "$1"; fi   # busybox (Alpine)
+elif command -v addgroup >/dev/null; then addgroup -g "$2" "$1"   # busybox (Alpine)
+else echo "$1:x:$2:" >> /etc/group; fi   # no tools at all (Void's base image)
 u=$(getent passwd "$3" | cut -d: -f1)
 if getent passwd "$1" >/dev/null; then :
 elif [ -n "$u" ]; then usermod -l "$1" -d "$4" -g "$2" "$u"
 elif command -v useradd >/dev/null; then useradd -u "$3" -g "$2" -M -d "$4" -s /bin/bash "$1"
-else adduser -D -H -u "$3" -G "$1" -h "$4" -s /bin/sh "$1"; fi"##;
+elif command -v adduser >/dev/null; then adduser -D -H -u "$3" -G "$1" -h "$4" -s /bin/sh "$1"
+else echo "$1:x:$3:$2::$4:/bin/sh" >> /etc/passwd; fi"##;
 
 const CLONE: &str = r##"
 set -e; s=$1 d=$2; mkdir "$d"; chmod --reference="$s" "$d"
 shopt -s dotglob nullglob
 for e in "$s"/*; do
-  case ${e##*/} in cyber.*) ;; etc|var|root) cp -a "$e" "$d/" ;; *) cp -al "$e" "$d/" ;; esac
+  case ${e##*/} in gen.*) ;; *) cp -a --reflink=auto -- "$e" "$d/" ;; esac
 done"##;
 
 /// args: root, then d<path> (directory) or f<path> (file) mount points.
@@ -1977,6 +2696,11 @@ want=$( { cat /root/.kbinbox/base.list /root/.kbinbox/packages; [ -z "$LOCALES" 
 apt-get update
 apt-mark showmanual | xargs -r apt-mark auto >/dev/null
 apt-get -y -o Dpkg::Options::=--force-confold install $want util-linux
+# EXTRAS ("trigger extra" lines): host-following packages, wherever their trigger got installed
+# (one these repositories don't carry is skipped, not fatal)
+ex=$(while read -r t x; do if [ -n "${x:-}" ] && [ "$(dpkg-query -W -f='${db:Status-Status}' "$t" 2>/dev/null)" = installed ]; then
+  if apt-cache show "$x" >/dev/null 2>&1; then echo "$x"; else echo "extra $x: not in these sources, skipped" >&2; fi; fi; done <<< "$EXTRAS" | sort -u)
+[ -z "$ex" ] || apt-get -y -o Dpkg::Options::=--force-confold install $ex
 apt-get -y -o Dpkg::Options::=--force-confold full-upgrade
 apt-get -y autoremove --purge
 command -v setpriv >/dev/null || apt-get -y install setpriv
@@ -2022,9 +2746,12 @@ names=$(pacman -Spdd --noconfirm --print-format %n $want | sort -u)
 pacman -Suu --needed --noconfirm $names util-linux
 aur=$(cat /root/.kbinbox/aur 2>/dev/null || true)
 [ -z "$aur" ] || aur_all $aur
+ex=$(while read -r t x; do if [ -n "${x:-}" ] && pacman -Q "$t" >/dev/null 2>&1; then
+  if pacman -Si "$x" >/dev/null 2>&1; then echo "$x"; else echo "extra $x: not in these mirrors, skipped" >&2; fi; fi; done <<< "$EXTRAS" | sort -u)
+[ -z "$ex" ] || pacman -S --needed --noconfirm $ex
 # Exactly what is listed stays explicit; everything else is a dependency, and orphans go.
 pacman -D --asdeps $(pacman -Qqe) >/dev/null
-pacman -D --asexplicit $names $aur util-linux >/dev/null
+pacman -D --asexplicit $names $aur $ex util-linux >/dev/null
 orphans=$(pacman -Qdttq || true)   # tt: optional deps (base-devel for pacman) do not keep a package
 [ -z "$orphans" ] || pacman -Rns --noconfirm $orphans
 pacman -Fy --noconfirm   # files databases, for `grabbit env NAME search`
@@ -2172,6 +2899,84 @@ printf '%s\n' $want bash setpriv tzdata | sort -u > /etc/apk/world
 apk update
 # --available: follow the repositories, even down (a pinned release older than the image)
 apk upgrade --available
+ex=$(while read -r t x; do if [ -n "${x:-}" ] && apk info -e "$t" >/dev/null 2>&1; then
+  if [ -n "$(apk search -e "$x" 2>/dev/null)" ]; then echo "$x"; else echo "extra $x: not in these repositories, skipped" >&2; fi; fi; done <<< "$EXTRAS" | sort -u)
+[ -z "$ex" ] || apk add $ex
+command -v setpriv >/dev/null
+"##;
+
+/// `env NAME bootstrap` for xbps: the sources, the indexes, and what the runner needs.
+const INDEX_XBPS: &str = r##"
+set -e
+if [ -n "$SOURCES" ]; then
+  mkdir -p /etc/xbps.d
+  printf '%s\n' "$SOURCES" | grep -v '^$' | sed 's/^/repository=/' > /etc/xbps.d/00-repository-main.conf
+fi
+xbps-install -Syu xbps   # xbps updates itself before it installs anything else
+for p in bash util-linux; do xbps-query "$p" >/dev/null 2>&1 || xbps-install -y "$p"; done
+"##;
+
+/// xbps environments: sh, the sources, xbps itself and bash, then XBPS_APPLY ($1) under bash.
+const XBPS_BOOT: &str = r##"
+set -e
+if [ -n "$SOURCES" ]; then
+  mkdir -p /etc/xbps.d
+  printf '%s\n' "$SOURCES" | grep -v '^$' | sed 's/^/repository=/' > /etc/xbps.d/00-repository-main.conf
+fi
+xbps-install -Syu xbps
+command -v bash >/dev/null || xbps-install -y bash
+exec bash -c "$1"
+"##;
+
+/// Runs as namespace root inside the new generation of an xbps environment, before FIXUPS.
+/// Same inputs as APPLY; SOURCES (written by XBPS_BOOT) are repository URLs.
+const XBPS_APPLY: &str = r##"
+set -euo pipefail
+{
+  if [ "$MINIMAL" = 1 ]; then
+    printf '%s\n' "noextract=/usr/share/doc/*" "noextract=/usr/share/man/*" "noextract=/usr/share/info/*"
+  fi
+  while IFS= read -r pat; do [ -z "$pat" ] || echo "noextract=$pat"; done <<< "$EXCLUDE"
+} > /etc/xbps.d/99-kbinbox.conf
+# bash and util-linux (setpriv) for the runner, findutils for FIXUPS: Void's base has none
+want=$( { cat /root/.kbinbox/base.list /root/.kbinbox/packages; echo bash; echo util-linux; echo findutils; } | sort -u)
+xbps-install -yu   # follow the repositories
+missing=$(for p in $want; do xbps-query "$p" >/dev/null 2>&1 || echo "$p"; done)
+[ -z "$missing" ] || xbps-install -y $missing
+ex=$(while read -r t x; do if [ -n "${x:-}" ] && xbps-query "$t" >/dev/null 2>&1; then
+  if xbps-query -R "$x" >/dev/null 2>&1; then echo "$x"; else echo "extra $x: not in these repositories, skipped" >&2; fi; fi; done <<< "$EXTRAS" | sort -u)
+[ -z "$ex" ] || xbps-install -y $ex
+# Exactly what is listed stays manual; everything else is a dependency, and orphans go.
+xbps-pkgdb -m auto $(xbps-query -l | awk '{ print $2 }' | sed 's/-[^-]*$//')
+xbps-pkgdb -m manual $want $ex
+xbps-remove -Ryo
+command -v setpriv >/dev/null
+"##;
+
+/// `env NAME bootstrap` for dnf: the image's repositories' metadata, kept in the shared cache.
+const INDEX_DNF: &str = r##"
+set -euo pipefail
+dnf -y --setopt=keepcache=True --setopt=optional_metadata_types=filelists makecache
+"##;
+
+/// Runs as namespace root inside the new generation of a dnf environment, before FIXUPS.
+/// Same inputs as APPLY, without SOURCES (the image's repositories).
+const DNF_APPLY: &str = r##"
+set -euo pipefail
+# filelists: the file index `grabbit env NAME search` reads from the shared cache
+opts=(-y --setopt=keepcache=True --setopt=optional_metadata_types=filelists --setopt=install_weak_deps=$([ "$RECOMMENDS" = 1 ] && echo True || echo False))
+[ "$MINIMAL" = 1 ] && opts+=(--setopt=tsflags=nodocs)
+want=$(cat /root/.kbinbox/base.list /root/.kbinbox/packages | sort -u)
+dnf "${opts[@]}" distro-sync   # follow the repositories, even down
+dnf "${opts[@]}" install $want util-linux
+ex=$(while read -r t x; do if [ -n "${x:-}" ] && rpm -q "$t" >/dev/null 2>&1; then
+  if dnf -q -C repoquery "$x" 2>/dev/null | grep -q .; then echo "$x"; else echo "extra $x: not in these repositories, skipped" >&2; fi; fi; done <<< "$EXTRAS" | sort -u)
+[ -z "$ex" ] || dnf "${opts[@]}" install $ex
+# Exactly what is listed (by the names that provide it) stays user-installed; everything
+# else is a dependency, and what nothing needs goes.
+dnf -yq mark dependency $(rpm -qa --qf '%{NAME}\n' | grep -vx gpg-pubkey | sort -u)
+dnf -yq mark user $(rpm -q --qf '%{NAME}\n' --whatprovides $want util-linux $ex | sort -u)
+dnf "${opts[@]}" autoremove
 command -v setpriv >/dev/null
 "##;
 
@@ -2190,6 +2995,41 @@ pub fn host_locales() -> Vec<String> {
         .filter(|l| {
             let plain = l.starts_with(|c: char| c.is_ascii_alphabetic()) && l.chars().all(|c| c.is_ascii_alphanumeric() || "_.@-".contains(c));
             plain && !["C", "POSIX"].contains(&l.as_str()) && !l.starts_with("C.")
+        })
+        .collect();
+    v.sort();
+    v.dedup();
+    v
+}
+
+/// A wayland-N socket in the user's runtime dir: a Wayland session is running.
+fn wayland_socket() -> bool {
+    let dir = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).or_else(|| {
+        let uid = run(Command::new("id").arg("-u")).ok()?;
+        Some(PathBuf::from(format!("/run/user/{uid}")))
+    });
+    dir.and_then(|d| fs::read_dir(d).ok()).into_iter().flatten().flatten().any(|e| {
+        let n = e.file_name();
+        let n = n.to_string_lossy();
+        n.starts_with("wayland-") && !n.ends_with(".lock")
+    })
+}
+
+/// The host's GPU vendors (amd, intel, nvidia), from the PCI vendor ids of its DRM cards.
+fn host_gpus() -> Vec<String> {
+    let mut v: Vec<String> = fs::read_dir("/sys/class/drm")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|c| {
+            let n = c.file_name().into_string().ok()?;
+            (n.starts_with("card") && !n.contains('-')).then_some(())?;
+            match fs::read_to_string(c.path().join("device/vendor")).ok()?.trim() {
+                "0x1002" => Some("amd".into()),
+                "0x8086" => Some("intel".into()),
+                "0x10de" => Some("nvidia".into()),
+                _ => None,
+            }
         })
         .collect();
     v.sort();
@@ -2220,6 +3060,7 @@ if [ "$MINIMAL" = 1 ]; then   # also strip what the base image shipped before th
 fi
 mkdir -p /usr/lib/kbinbox/terminfo   # mount point for the host TERMINFO dir
 mkdir -p /usr/local/share/fonts/host   # mount point for the host's /usr/share/fonts
+mkdir -p /usr/local/share/themes /usr/local/share/icons   # ... and its themes and icons
 # The host's locales (LANG, LC_*), compiled under the names glibc looks up (en_US.utf8), so the
 # runner can pass your locale through. musl (Alpine) has no localedef and takes any name.
 if [ -n "${LOCALES:-}" ] && command -v localedef >/dev/null && [ -d /usr/share/i18n/locales ]; then
@@ -2243,7 +3084,9 @@ mkdir -p /usr/lib/kbinbox/nvidia
 for f in libnvidia-opencl.so.1 libcuda.so.1 libnvidia-ptxjitcompiler.so.1 libnvidia-nvvm.so.4; do
   touch /usr/lib/kbinbox/nvidia/$f
 done
-if [ -d /etc/OpenCL/vendors ]; then
+# wherever there is an OpenCL loader, even with no driver package to make the vendors dir
+if [ -d /etc/OpenCL/vendors ] || compgen -G '/usr/lib*/libOpenCL.so.1' >/dev/null || compgen -G '/usr/lib/*/libOpenCL.so.1' >/dev/null; then
+  mkdir -p /etc/OpenCL/vendors
   echo /usr/lib/kbinbox/nvidia/libnvidia-opencl.so.1 > /etc/OpenCL/vendors/host-nvidia.icd
 fi
 "##;
@@ -2255,11 +3098,13 @@ mod tests {
     #[test]
     fn image_refs() {
         let r = |s| image_ref(s).unwrap();
-        assert_eq!(r("debian:trixie"), ("library/debian".into(), "trixie".into()));
-        assert_eq!(r("kalilinux/kali-last-release"), ("kalilinux/kali-last-release".into(), "latest".into()));
-        assert_eq!(r("ubuntu"), ("library/ubuntu".into(), "latest".into()));
-        assert!(image_ref("ghcr.io/x/y:1").is_err());
-        assert!(image_ref("x@sha256:00").is_err());
+        let hub = |r: &str, t: &str| (DOCKER_HUB.to_string(), r.to_string(), t.to_string());
+        assert_eq!(r("debian:trixie"), hub("library/debian", "trixie"));
+        assert_eq!(r("kalilinux/kali-last-release"), hub("kalilinux/kali-last-release", "latest"));
+        assert_eq!(r("ubuntu"), hub("library/ubuntu", "latest"));
+        assert_eq!(r("ghcr.io/void-linux/void-glibc:20260101R1"), ("ghcr.io".into(), "void-linux/void-glibc".into(), "20260101R1".into()));
+        assert_eq!(r("localhost:5000/x"), ("localhost:5000".into(), "x".into(), "latest".into()));
+        assert!(image_ref("x@sha256:00").is_err() && image_ref("ghcr.io//x").is_err() && image_ref("a/../b").is_err() && image_ref("x;y").is_err());
     }
 
     #[test]
@@ -2282,18 +3127,37 @@ mod tests {
         assert_eq!(apk_split("py3-yaml-6.0.2-r1"), Some(("py3-yaml", "6.0.2-r1")));
         assert_eq!(apk_split("busybox-1.37.0-r30"), Some(("busybox", "1.37.0-r30")));
         assert_eq!(apk_split("nope"), None);
+        assert_eq!(pkg_name("dnf", "perl-Text-CSV"), "perl-Text-CSV");
+        assert_eq!(xbps_split("python3-yaml-6.0.2_1"), Some(("python3-yaml", "6.0.2_1")));
+        assert_eq!(xbps_split("nope"), None);
+        let table = "Package Arch Version Repository Size\nInstalling:\n ripgrep x86_64 15.2.0-1.fc45 fedora 4.6 MiB\nInstalling dependencies:\n libx x86_64 1-1 fedora 1 KiB\nUpgrading:\n zlib x86_64 2-1 fedora 1 KiB\n   replacing zlib x86_64 1-1\nTransaction Summary:\n Installing: 2 packages\n";
+        assert_eq!(dnf_plan(table), "Inst ripgrep\nInst libx\n");
+    }
+
+    #[test]
+    fn package_name_rules_per_backend() {
+        let check = |backend: &str, image: &str, pkg: &str| {
+            let y = format!("backend: {backend}\nimage: {image}\n");
+            let env: Env = serde_norway::from_str(&y).unwrap();
+            let p = Pkg { src: format!("x:{pkg}"), ..Default::default() };
+            Ctx::new("x", &env, vec![&p], Path::new("/nonexistent"), PathBuf::from("/x")).unwrap().validate_pkgs().is_ok()
+        };
+        assert!(check("dnf", "fedora", "perl-Text-CSV") && check("xbps", "v", "SDL2") && check("dnf", "fedora", "gcc-c++"));
+        assert!(!check("apt", "d", "Perl") && !check("dnf", "fedora", "-x") && !check("xbps", "v", "a;b") && !check("dnf", "fedora", "a/b"));
     }
 
     #[test]
     fn desktop_entries() {
-        let text = "[Desktop Entry]\nType=Application\nName=Wireshark\nTryExec=wireshark\nExec=wireshark %f\nIcon=org.wireshark.Wireshark\n[Desktop Action x]\nExec=/usr/bin/other\n";
+        let text = "[Desktop Entry]\nType=Application\nName=Wireshark\nTryExec=wireshark\nExec=wireshark %f\nIcon=org.wireshark.Wireshark\nDBusActivatable=true\nActions=x;y;\n[Desktop Action x]\nExec=/usr/bin/other\n[Desktop Action y]\nExec=/usr/bin/wireshark -k\n";
         assert_eq!(desktop_cmd(text).as_deref(), Some("wireshark"));
         assert_eq!(desktop_cmd("[Desktop Entry]\nType=Link\nExec=x\n"), None);
         assert_eq!(desktop_cmd("[Desktop Entry]\nExec=\"/usr/bin/ghidra\"\n").as_deref(), Some("ghidra"));
         let exported: BTreeSet<String> = ["wireshark".to_string()].into();
         let out = rewrite_desktop(text, Path::new("/b"), &exported, |i| Some(format!("/c/{i}.svg")));
         assert!(out.contains("Exec=/b/wireshark %f\n") && out.contains("Icon=/c/org.wireshark.Wireshark.svg\n"));
-        assert!(!out.contains("TryExec") && out.contains("Exec=/usr/bin/other\n"));
+        assert!(out.contains("Actions=y;\n") && out.contains("Exec=/b/wireshark -k\n"));
+        assert!(!out.contains("TryExec") && !out.contains("/usr/bin/other") && !out.contains("DBusActivatable"));
+        assert_eq!(desktop_exec_path(Path::new("/a b/%c")), "\"/a b/%%c\"");
     }
 
     #[test]
@@ -2323,7 +3187,38 @@ mod tests {
     }
 
     #[test]
-    fn rendered_config_round_trips_through_bash() {
+    fn blocked_generation_activation_keeps_old_exports() {
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let temp = std::env::temp_dir().join(format!("grabbit-activation-test-{}-{stamp}", std::process::id()));
+        fs::create_dir(&temp).unwrap();
+        let env = toml::from_str::<Env>(r#"image = "alpine""#).unwrap();
+        let ctx = Ctx::new("fixture", &env, vec![], &temp, temp.join("runner")).unwrap();
+        for n in [1, 2] {
+            let generation = ctx.gen_dir(n);
+            let bin = generation.join(GENERATION_BIN);
+            fs::create_dir_all(&bin).unwrap();
+            fs::write(bin.join("example"), n.to_string()).unwrap();
+            fs::write(generation.join(GENERATION_RUNTIME), format!("exports\0example=tool{n}\0")).unwrap();
+        }
+        symlink("gens/1", ctx.home.join("current")).unwrap();
+        fs::create_dir(ctx.bin_dir()).unwrap();
+        fs::write(ctx.bin_dir().join("example"), "1").unwrap();
+        let blocked = ctx.home.join("current.new");
+        fs::create_dir(&blocked).unwrap();
+        assert!(ctx.activate(2).is_err());
+        assert_eq!(ctx.current(), Some(1));
+        assert_eq!(fs::read_to_string(ctx.bin_dir().join("example")).unwrap(), "1");
+        fs::remove_dir(&blocked).unwrap();
+        ctx.activate(2).unwrap();
+        assert_eq!(ctx.current(), Some(2));
+        assert_eq!(fs::read_link(ctx.bin_dir()).unwrap(), Path::new("current/gen.bin"));
+        assert_eq!(fs::read_to_string(ctx.bin_dir().join("example")).unwrap(), "2");
+        assert_eq!(fs::read_to_string(ctx.home.join("current").join(GENERATION_RUNTIME)).unwrap(), "exports\0example=tool2\0");
+        fs::remove_dir_all(temp).unwrap();
+    }
+
+    #[test]
+    fn rendered_config_round_trips_as_data() {
         let env: Env = toml::from_str(
             r#"image = "kalilinux/kali-last-release"
                sources = ["deb http://x kali main"]
@@ -2334,9 +3229,62 @@ mod tests {
         nmap.bin = Some([("certipy".to_string(), "certipy-ad".to_string()), ("nc".to_string(), "nc".to_string())].into());
         let ctx = Ctx::new("kali", &env, vec![&nmap], Path::new("/nonexistent/grabbit"), PathBuf::from("/nonexistent/grabbit-run")).unwrap();
         let conf = ctx.render();
-        assert_eq!(conf_array(&conf, "packages").unwrap(), ["nmap"]);
-        assert_eq!(conf_array(&conf, "exports").unwrap(), ["certipy=certipy-ad", "nc"]);
-        assert_eq!(conf_array(&conf, "smoke").unwrap(), ["python3 -c 'import impacket'", "nmap --version"]);
-        assert_eq!(conf_array(&conf, "sources").unwrap(), ["deb http://x kali main"]);
+        let settings = parse_config(&conf).unwrap();
+        assert_eq!(settings["packages"], ["nmap"]);
+        assert_eq!(settings["exports"], ["certipy=certipy-ad", "nc"]);
+        assert_eq!(settings["smoke"], ["python3 -c 'import impacket'", "nmap --version"]);
+        assert_eq!(settings["sources"], ["deb http://x kali main"]);
+        assert_eq!(parse_config("packages=(vim jq) # legacy\nbinds=(\"/path with spaces\")\n").unwrap()["binds"], ["/path with spaces"]);
+        assert!(parse_config("packages=(vim)\nsource another-file").is_err());
+        assert!(parse_config("packages=($(date))").is_err());
+    }
+
+    fn kali_ctx<'a>(env: &'a Env, pkgs: Vec<&'a Pkg>) -> Ctx<'a> {
+        Ctx::new("kali", env, pkgs, Path::new("/nonexistent/grabbit"), PathBuf::from("/nonexistent/grabbit-run")).unwrap()
+    }
+
+    /// The whole rendered config, minus the host-derived blocks, so any change to the format shows
+    /// up as a snapshot diff (and would rebuild every environment: review it as such).
+    #[test]
+    fn rendered_config_snapshot() {
+        let env: Env = toml::from_str(
+            r#"image = "kalilinux/kali-last-release"
+               sources = ["deb http://x kali main"]
+               testcmd = ["python3 -c 'import impacket'"]
+               raw = ["nmap"]
+               display = "x11"
+               gpu = "nvidia""#,
+        )
+        .unwrap();
+        let mut nmap = Pkg { src: "kali:nmap".into(), testcmd: Some("nmap --version".into()), ..Default::default() };
+        nmap.bin = Some([("nmap".to_string(), "nmap".to_string())].into());
+        let certipy = Pkg { src: "kali:certipy-ad".into(), bin: Some([("certipy".to_string(), "certipy-ad".to_string())].into()), ..Default::default() };
+        let ctx = kali_ctx(&env, vec![&nmap, &certipy]);
+        insta::assert_snapshot!(conf_body(&ctx.render()));
+    }
+
+    proptest::proptest! {
+        /// Any testcmd survives render -> parse unchanged: quotes, $(), backticks, globs.
+        #[test]
+        fn testcmds_round_trip_through_the_config(cmds in proptest::collection::vec("[ -~]{0,40}", 0..5)) {
+            let env = Env { testcmd: cmds.clone(), ..toml::from_str(r#"image = "x/y""#).unwrap() };
+            let conf = kali_ctx(&env, vec![]).render();
+            let parsed = parse_config(&conf).unwrap();
+            proptest::prop_assert_eq!(&parsed["smoke"], &cmds);
+        }
+
+        /// conf_body ignores comments and the host blocks, and is idempotent.
+        #[test]
+        fn conf_body_ignores_host_blocks(
+            body in proptest::collection::vec("[a-z]{1,8}=\\(\\)", 0..6),
+            locales in proptest::collection::vec("  '[a-z_.A-Z0-9]{1,12}'", 0..4),
+            extras in proptest::collection::vec("  '[a-z0-9 -]{1,20}'", 0..4),
+            comment in "# [ -~]{0,30}",
+        ) {
+            let plain = body.join("\n") + "\n";
+            let host = format!("{comment}\n{plain}locales=(\n{}\n)\nextras=(\n{}\n)\n", locales.join("\n"), extras.join("\n"));
+            proptest::prop_assert_eq!(conf_body(&host), conf_body(&plain));
+            proptest::prop_assert_eq!(conf_body(&conf_body(&host)), conf_body(&host));
+        }
     }
 }

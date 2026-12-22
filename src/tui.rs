@@ -121,6 +121,8 @@ impl State<'_> {
         match k.code {
             KeyCode::Esc => return Act::Quit,
             KeyCode::Char('c') if ctrl => return Act::Quit,
+            KeyCode::Enter if self.busy() => {}
+            KeyCode::Char('l') if ctrl && self.busy() => {}
             KeyCode::Enter => match self.table.selected().and_then(|i| self.hits.get(i)) {
                 Some(h) if self.listed.contains(&h.key()) => self.note = format!("{} is already in packages.yaml", h.spec()),
                 Some(h) => return Act::Add(h.spec()),
@@ -315,5 +317,43 @@ fn ui_loop(term: &mut DefaultTerminal, listed: &BTreeSet<String>, sources: Vec<S
                 Act::Add(spec) => return Ok(Some(spec)),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn adds_only_after_the_current_search_finishes() {
+        let listed = BTreeSet::new();
+        let mut table = TableState::default();
+        table.select(Some(0));
+        let mut state = State {
+            query: "new".into(),
+            shown_q: "old".into(),
+            hits: vec![Hit { source: "pypi".into(), name: "old".into(), version: "1".into(), desc: String::new(), pop: None }],
+            warn: vec![],
+            table,
+            seq: 1,
+            shown: 1,
+            edited: Some(Instant::now()),
+            note: String::new(),
+            listed: &listed,
+            started: Instant::now(),
+            sources: vec![],
+        };
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        let lib = KeyEvent::new(KeyCode::Char('l'), KeyModifiers::CONTROL);
+        assert!(matches!(state.key(enter), Act::Stay));
+        assert!(matches!(state.key(lib), Act::Stay));
+        state.edited = None;
+        state.seq += 1;
+        assert!(matches!(state.key(enter), Act::Stay));
+        assert!(matches!(state.key(lib), Act::Stay));
+        state.shown = state.seq;
+        state.hits[0].name = "new".into();
+        assert!(matches!(state.key(enter), Act::Add(spec) if spec == "pypi:new"));
+        assert!(matches!(state.key(lib), Act::Add(spec) if spec == "lib:new"));
     }
 }

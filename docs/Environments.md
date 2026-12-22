@@ -20,18 +20,18 @@ tools:
     jq=1.8.2-r0:                     # pin a version
 ```
 
-A section named `kali`, `debian`, `ubuntu`, `arch` or `alpine` gets its backend, image and sources from a [module](Modules.md). Any other section names its module (`module: alpine`) or sets them itself.
+A section named `kali`, `debian`, `ubuntu`, `arch`, `alpine`, `void` or `fedora` gets its backend, image and sources from a [module](Modules.md). Any other section names its module (`module: alpine`) or sets them itself.
 
 ## Settings
 
 | Setting | Meaning |
 |---|---|
-| `backend` | `apt` (default), `pacman` or `apk` |
-| `image` | Docker Hub image for generation 0, `name[:tag]`, pulled without a Docker daemon |
-| `sources` | apt source lines, pacman mirror URLs, or apk repository URLs. For pacman and apk, empty keeps the image's own |
+| `backend` | `apt` (default), `pacman`, `apk`, `xbps` (Void) or `dnf` (Fedora) |
+| `image` | the image for generation 0, `[registry/]name[:tag]`, pulled without a Docker daemon. Without a registry it is Docker Hub; `ghcr.io/void-linux/void-glibc` and other registries that allow anonymous pulls work too |
+| `sources` | apt source lines, pacman mirror URLs, or apk or xbps repository URLs. For pacman, apk and xbps, empty keeps the image's own. dnf always uses the image's repositories |
 | `module` | a [module](Modules.md) name, or `none` |
 | `minimal` | Strip docs, man pages and translations. On by default |
-| `recommends` | Also install apt Recommends. Off by default |
+| `recommends` | Also install apt Recommends, or dnf weak dependencies. Off by default |
 | `exclude` | Path globs to leave out |
 | `keep` | How many generations gc keeps. Default 3 |
 | `auto_gc` | Run gc after each build. On by default |
@@ -40,13 +40,28 @@ A section named `kali`, `debian`, `ubuntu`, `arch` or `alpine` gets its backend,
 | `binds` | Host paths to mount inside |
 | `hooks` | Shell commands run inside each build |
 | `elevate` | `doas` or `sudo`, for raw mode when the helper isn't setuid |
+| `display` | `auto` (default: follow the host), `wayland` or `x11`. See Graphical apps |
+| `gpu` | `auto` (default: the host's GPUs), `amd`, `intel`, `nvidia` or `none`. See Graphical apps |
 | `home` | Somewhere else to store the environment. Raw mode then doesn't work |
 
-Each package can take `testcmd` and `bin` (extra commands to put on `PATH`, or a rename: `bin: { certipy: certipy-ad }`). Pin a version with `name=version`.
+A top-level `defaults:` section gives every environment settings it doesn't write itself, ahead of its module's:
+
+```yaml
+defaults:
+  minimal: true
+  keep: 3
+```
+
+Each package can take `testcmd` and `bin` (extra commands to put on `PATH`, or a rename: `bin: { certipy: certipy-ad }`). Pin a version with `name=version` (apt and apk). xbps and dnf take plain package names, which may have capitals (`perl-Text-CSV`).
+
+Void and Fedora differ from the others in a few ways:
+
+- **Void** (`xbps`): the base image has no bash, `find` or user tools, so each build installs `bash`, `util-linux` and `findutils`. xbps has no index of which package ships which command, so `grabbit env NAME search CMD` lists packages *named* like the command instead.
+- **Fedora** (`dnf`): each build also fetches the repositories' file lists into the shared cache, which `env NAME search CMD` reads. Downloaded packages stay in the shared cache (`keepcache`), so a rebuild downloads nothing new.
 
 ## Generations
 
-Generation 0 is the bare image. Each build clones it, installs exactly the listed packages and their dependencies, runs the testcmds, and only then points `current` at the new generation. If anything fails, the old generation stays current.
+Generation 0 is the bare image. Each build clones it, installs exactly the listed packages and their dependencies, runs the testcmds, and only then points `current` at the new generation. The exported commands and their runtime settings follow that pointer during a switch or rollback.
 
 ```sh
 grabbit env arch list          # generations, with dates and package counts
@@ -56,13 +71,16 @@ grabbit update arch            # rebuild with the newest packages
 grabbit env arch gc 2          # delete old generations
 ```
 
-Files identical across generations are hardlinked, so a file manager overstates the disk use. `du` over all generations at once counts each file only once.
+The staging copy has independent files so package scripts cannot modify older generations through shared inodes. Grabbit hardlinks identical files after the build, so a file manager can overstate disk use. `du` over all generations at once counts each shared file once.
 
 A section with no `packages:` is never built by `sync`. `grabbit env NAME bootstrap` pulls just the image and its package indexes, so `grabbit search NAME:QUERY` works before you install anything.
 
 ## Commands and menu entries
 
+Use `grabbit env NAME run -- COMMAND [ARG]...` to select an environment explicitly. It can run commands that are absent from the profile or whose name another package owns. Arguments after `--` go to the environment command, and the command's exit status is returned to your shell. Configured `bin:` aliases and raw-mode settings still apply.
+
 - A command is exported when it is in a listed package's file list, or when it is a link in a bin directory that resolves to such a file. That covers update-alternatives links and Metasploit's `msf*` links.
+- A command the host already has in `/usr/bin`, `/bin`, `/usr/sbin` or `/sbin` stays the host's, so inetutils can't replace your `hostname`. The exceptions are a listed package's own name (`hashcat:` exports `hashcat`) and anything under the package's `bin:` (`netcat-openbsd: { bin: [nc] }`). The build log names the commands it left to the host.
 - Exported commands go in `~/.local/share/grabbit/<env>/bin`, and the profile links to them.
 - A `.desktop` file whose program is an exported command is installed as `~/.local/share/applications/grabbit-<env>-*.desktop`, with `Exec` and `Icon` pointing into the environment. For Kali, `kali-menu` (included by the kali module) provides entries for tools that don't ship their own, such as Ghidra.
 - `grabbit env NAME search CMD` finds which package provides a command.
@@ -72,6 +90,21 @@ A section with no `packages:` is never built by `sync`. `grabbit env NAME bootst
 - **Locale:** each build compiles your locales (`LANG` and any `LC_*`, as set when that build runs), and commands then run with your locale instead of `C.UTF-8`. A changed locale lands with the next build. If a generation lacks one of your locales, commands fall back to `C.UTF-8`. Alpine (musl) takes any locale name but sorts like C.
 - **Time zone:** passed as `TZ`, from your `/etc/localtime`.
 - **Fonts:** the host's `/usr/share/fonts` is mounted read-only at `/usr/local/share/fonts/host`, where fontconfig looks. Your `~/.local/share/fonts` and `~/.config/fontconfig` are visible anyway.
+- **Themes and icons:** the host's `/usr/share/themes` and `/usr/share/icons` are mounted read-only under `/usr/local/share`. Your `~/.local/share/themes`, `~/.local/share/icons` and `~/.config/gtk-3.0` are visible anyway, so GTK apps get your theme, icons and cursor.
+
+## Graphical apps
+
+Each build adds packages that follow the host, only where something that needs them is installed:
+
+| When | Added |
+|---|---|
+| Wayland (`display: auto` with `WAYLAND_DISPLAY` set, or `display: wayland`) and Qt is installed | the Qt Wayland plugin: `qt6-wayland`/`qtwayland5` (apt), `qt6-wayland`/`qt5-wayland` (pacman), `qt6-qtwayland`/`qt5-qtwayland` (apk) |
+| The host sets `QT_QPA_PLATFORMTHEME=qt6ct` and Qt 6 is installed | `qt6ct` |
+| An AMD or Intel GPU (`gpu: auto` finds them in `/sys/class/drm`) and the OpenCL loader is installed | `mesa-opencl-icd`/`intel-opencl-icd` (apt), `opencl-mesa`/`intel-compute-runtime` (pacman) |
+
+An NVIDIA GPU needs no package: the runner mounts the host driver's OpenCL and CUDA libraries. Like locales, these extras follow the machine that runs the build and never trigger a rebuild on their own.
+
+At run time, `display: x11` sends every GUI through XWayland (it unsets `WAYLAND_DISPLAY` and sets `QT_QPA_PLATFORM=xcb`, `GDK_BACKEND=x11`). Otherwise, on Wayland, Electron and Chromium apps get `ELECTRON_OZONE_PLATFORM_HINT=auto` so they run natively.
 
 ## The AUR
 
@@ -81,9 +114,17 @@ A PKGBUILD is code from strangers: read it on aur.archlinux.org before listing a
 
 ## Raw mode
 
-Commands in `raw:` run through `/usr/local/libexec/grabbit-raw`, a small static helper that runs them as you with only `CAP_NET_RAW`, `CAP_NET_ADMIN` and `CAP_NET_BIND_SERVICE`: enough for raw sockets, monitor mode and low ports. It picks the environment by name under `~/.local/share/grabbit`, never by path, and executes nothing from the generation while privileged. Install it:
+Commands in `raw:` run through the root-owned `/usr/local/libexec/grabbit-raw` helper as you with `CAP_NET_RAW`, `CAP_NET_ADMIN` and `CAP_NET_BIND_SERVICE`. These capabilities allow raw sockets, monitor mode and low ports. The helper selects an environment by name under `~/.local/share/grabbit` and drops its other privileges before running a command in the generation.
+
+For a sudo-based setup, install the executable without setuid and set `elevate: sudo` in the environment. The runner invokes sudo on the absolute helper path. `grabbit-run sudo COMMAND` also selects raw mode explicitly. Start the runner and its exported commands as your regular user.
 
 ```sh
 (cd raw && cargo build --release)
-sudo install -D -o root -g "$(id -gn)" -m 4750 raw/target/release/grabbit-raw /usr/local/libexec/grabbit-raw
+sudo install -D -o root -g root -m 0755 raw/target/release/grabbit-raw /usr/local/libexec/grabbit-raw
 ```
+
+For a setuid installation, use mode `4750` and a dedicated group containing only users who should receive the host network capabilities. Every member of the helper's group can run it.
+
+To build a helper without a host ELF interpreter dependency, set `RUSTFLAGS='-C target-feature=+crt-static'` on the cargo build command.
+
+On NixOS, build the dynamic helper with the NixOS toolchain so it uses that system's loader. For a helper built on another machine, use a static build compatible with the VM's CPU.

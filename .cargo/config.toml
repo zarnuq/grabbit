@@ -1,0 +1,5 @@
+[alias]
+# every test's full transcript (command, exit, stdout, stderr, store tree), passing or not
+vtest = "test -- --show-output"
+# the real environment builds: network, bwrap, subordinate ids, about a minute
+livetest = "test --test env_live -- --ignored --nocapture"

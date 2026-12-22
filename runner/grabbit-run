@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/usr/bin/env bash
 # grabbit-run <cmd> [args...]: run a command inside the current generation of a grabbit
 # environment. grabbit installs this file (it is embedded in grabbit); edits here are overwritten.
 #   GRABBIT_ROOT=1     namespace root, rootfs writable (apt, pacman, apk). No real privileges.
@@ -6,58 +6,52 @@
 #                   with only NET_RAW/NET_ADMIN/NET_BIND_SERVICE (raw sockets, monitor mode,
 #                   low ports). `grabbit-run sudo|doas <cmd>` does the same.
 #   GRABBIT_GEN=<dir>  use this rootfs instead of $GRABBIT_HOME/current.
-# raw=() and binds=() come from $GRABBIT_HOME/live.conf, which grabbit writes (GRABBIT_CONFIG).
+#   grabbit-run --     pass the next word as the command, including sudo or doas.
+# Runtime settings come from the selected generation, with live.conf for older generations.
 # Commands in raw=() get GRABBIT_RAW=1 automatically; GRABBIT_RAW=0 opts out.
 # Called through a symlink named <cmd>, runs <cmd>. exports=("name=cmd") symlinks run cmd.
-# `doas <cmd>` (or sudo without secure_path) finds the symlink through your PATH and starts
-# this as root: that is handed straight to the raw-mode helper (you + network caps only).
-# Which tool raw mode uses: the `grabbit-run doas|sudo` prefix, else elevate= in cyber.conf,
+# Which tool raw mode uses: the `grabbit-run doas|sudo` prefix, else the elevate setting,
 # else doas if installed, else sudo.
 set -e
+uid=$(id -u)
+if [ "$uid" = 0 ]; then
+  echo "grabbit-run: run as yourself; only /usr/local/libexec/grabbit-raw needs elevation" >&2
+  exit 1
+fi
 GRABBIT_HOME=${GRABBIT_HOME:-$HOME/.local/share/grabbit/kali}
-R=${GRABBIT_GEN:-$GRABBIT_HOME/current}
+GRABBIT_HOME=${GRABBIT_HOME%/}
+R=${GRABBIT_GEN:-}
+if [ -z "$R" ]; then
+  # Read current once so config, rootfs, and raw mode use the same generation.
+  link=$(readlink -- "$GRABBIT_HOME/current") || link=current
+  case $link in /*) R=$link ;; *) R=$GRABBIT_HOME/$link ;; esac
+fi
 # Raw mode's helper takes the environment by name: <name> of ~/.local/share/grabbit/<name>.
 box=${GRABBIT_HOME%/}; box=${box##*/}
 case $box in ''|-*|*[!A-Za-z0-9_-]*) box= ;; esac
 
 self=${0##*/}
 case $self in grabbit-run|.grabbit-run) ;; *) set -- "$self" "$@" ;; esac
-case ${1:-} in sudo|doas) elev=$1; shift; GRABBIT_RAW=1 ;; esac
+elev=
+case ${1:-} in
+  --) shift ;;
+  sudo|doas) elev=$1; shift; GRABBIT_RAW=1 ;;
+esac
 [ $# -gt 0 ] || set -- bash
-
-if [ "$(id -u)" = 0 ]; then
-  # Started as root by doas or sudo (which have already reset the environment): read nothing of
-  # yours, run nothing else, just hand over to the root-owned helper.
-  [ -n "${DOAS_USER:-}${SUDO_USER:-}" ] || { echo "grabbit-run: run as yourself, or via doas/sudo for raw mode" >&2; exit 1; }
-  H=/usr/local/libexec/grabbit-raw
-  [ -x "$H" ] || { echo "grabbit-run: raw mode needs $H (see raw/ in the grabbit repo)" >&2; exit 1; }
-  hargs=()
-  [ -n "${TERM:-}" ] && hargs+=(--env "TERM=$TERM")
-  [ -n "${DISPLAY:-}" ] && hargs+=(--env "DISPLAY=$DISPLAY")
-  [ -d /usr/share/terminfo ] && hargs+=(--terminfo /usr/share/terminfo)   # host terminal types (xterm-kitty)
-  # Only the name goes to the helper, which resolves it under the caller's own home.
-  case ${GRABBIT_HOME%/} in
-    */.local/share/grabbit/"$box") [ -n "$box" ] && hargs+=(--box "$box") ;;
-  esac
-  [ ${#hargs[@]} -gt 0 ] && [ "${hargs[-2]}" = --box ] || {
-    echo "grabbit-run: raw mode works only on environments in ~/.local/share/grabbit" >&2; exit 1; }
-  exec "$H" "${hargs[@]}" current "$PWD" -- "$@"
-fi
 
 if [ ! -d "$R/usr" ]; then
   echo "grabbit-run: no generation at $R (run: grabbit sync)" >&2; exit 1
 fi
-if [ -x /usr/bin/bwrap ]; then B=/usr/bin/bwrap
-else B=$(command -v bwrap) || { echo "grabbit-run: bwrap not found" >&2; exit 1; }
-fi
-
-uid=$(id -u) gid=$(id -g)
-read -r su sc < <(awk -F: -v u="$(id -un)" '$1==u{print $2, $3; exit}' /etc/subuid)
-read -r sg gc < <(awk -F: -v u="$(id -un)" '$1==u{print $2, $3; exit}' /etc/subgid)
-[ -n "$sc" ] && [ -n "$gc" ] || { echo "grabbit-run: no /etc/subuid or /etc/subgid entry" >&2; exit 1; }
-# Inner 0..uid-1 and uid+1.. go to the subordinate range; inner uid stays your uid.
-MAP=(--map-users="0:$su:$uid" --map-users="$uid:$uid:1" --map-users="$((uid+1)):$((su+uid+1)):$((sc-uid-1))"
-     --map-groups="0:$sg:$gid" --map-groups="$gid:$gid:1" --map-groups="$((gid+1)):$((sg+gid+1)):$((gc-gid-1))")
+read_subids() {
+  awk -F: -v u="$user" -v id="$2" '
+    $1 == u {
+      if ($2 ~ /^[0-9]+$/ && $3 ~ /^[0-9]+$/ &&
+          $3 > id + 1 && $2 + $3 <= 4294967295)
+        printf "%.0f %.0f\n", $2, $3
+      exit
+    }
+  ' "$1"
+}
 
 # A home outside /home (/var/lib/x) is bound at its own path; grabbit creates the
 # mount point in each generation (the rootfs is read-only here, so bwrap cannot).
@@ -70,7 +64,7 @@ if [ "${GRABBIT_ROOT:-0}" = 1 ]; then
   # Builds: a clean environment (no tokens from your shell), a private /dev (no access to
   # your terminals or /dev/shm) and HOME=/root, so hook installs land inside the rootfs.
   ARGS=(--clearenv --dev /dev)
-  for v in TERM EXCLUDE SOURCES MINIMAL RECOMMENDS LOCALES; do
+  for v in TERM EXCLUDE SOURCES MINIMAL RECOMMENDS LOCALES EXTRAS; do
     [ -n "${!v+set}" ] && ARGS+=(--setenv "$v" "${!v}")
   done
   ARGS+=(--setenv HOME /root)
@@ -138,9 +132,24 @@ LINGER=(bash -c '"$@"; rc=$?
     n=0; for p in /proc/[0-9]*; do case ${p#/proc/} in 1|$$) ;; *) n=$((n+1)) ;; esac; done
     [ "$n" -gt 0 ] || exit "$rc"; sleep 1
   done' grabbit-run)
-raw=() binds=() exports=() elevate=
+raw=() binds=() exports=() elevate= display=
 CFG=${GRABBIT_CONFIG:-$GRABBIT_HOME/live.conf}
-if [ -f "$CFG" ]; then
+if [ "$CFG" = "$GRABBIT_HOME/live.conf" ] && [ -d "$R/gen.bin" ]; then
+  while IFS= read -r -d '' key || [ -n "$key" ]; do
+    if ! IFS= read -r -d '' val; then
+      echo "grabbit-run: incomplete runtime settings in $R/gen.runtime" >&2
+      exit 1
+    fi
+    case $key in
+      raw) raw+=("$val") ;;
+      binds) binds+=("$val") ;;
+      exports) exports+=("$val") ;;
+      elevate) elevate=$val ;;
+      display) display=$val ;;
+      *) echo "grabbit-run: unknown runtime setting in $R/gen.runtime" >&2; exit 1 ;;
+    esac
+  done < "$R/gen.runtime"
+elif [ -f "$CFG" ]; then
   if bash -n "$CFG" 2>/dev/null; then
     # shellcheck disable=SC1090
     . "$CFG"
@@ -156,6 +165,15 @@ if [ "${GRABBIT_ROOT:-0}" != 1 ] && [ -z "${GRABBIT_RAW+set}" ]; then
   for c in "${raw[@]}"; do [ "$c" = "$1" ] && GRABBIT_RAW=1 && break; done
 fi
 # Host NVIDIA compute libraries (they need only glibc) so GPU tools like hashcat work.
+# display=x11: GUIs go through XWayland. Otherwise Electron and Chromium apps run natively on
+# Wayland when there is one (Qt and GTK already follow WAYLAND_DISPLAY).
+if [ "${GRABBIT_ROOT:-0}" != 1 ]; then
+  if [ "${display:-auto}" = x11 ]; then
+    ARGS+=(--unsetenv WAYLAND_DISPLAY --setenv QT_QPA_PLATFORM xcb --setenv GDK_BACKEND x11 --setenv ELECTRON_OZONE_PLATFORM_HINT x11)
+  elif [ -n "${WAYLAND_DISPLAY:-}" ] && [ -z "${ELECTRON_OZONE_PLATFORM_HINT+set}" ]; then
+    ARGS+=(--setenv ELECTRON_OZONE_PLATFORM_HINT auto)
+  fi
+fi
 if [ "${GRABBIT_ROOT:-0}" != 1 ] && [ -e /dev/nvidiactl ] && [ -d "$R/usr/lib/kbinbox/nvidia" ]; then
   nv=0
   for f in libnvidia-opencl.so.1 libcuda.so.1 libnvidia-ptxjitcompiler.so.1 libnvidia-nvvm.so.4; do
@@ -187,6 +205,10 @@ elif [ "${GRABBIT_RAW:-0}" != 1 ]; then   # raw mode: the helper builds its own 
   if [ -d /usr/share/fonts ] && [ -d "$R/usr/local/share/fonts/host" ]; then
     ARGS+=(--ro-bind /usr/share/fonts /usr/local/share/fonts/host)
   fi
+  # the host's GTK themes and icon themes (yours in ~/.local/share are already there)
+  for d in themes icons; do
+    if [ -d "/usr/share/$d" ] && [ -d "$R/usr/local/share/$d" ]; then ARGS+=(--ro-bind "/usr/share/$d" "/usr/local/share/$d"); fi
+  done
   if [ -n "$home_c" ]; then
     if [ -d "$R$home_c" ]; then ARGS+=(--bind "$home_c" "$home_c")
     else
@@ -215,24 +237,39 @@ if [ "${GRABBIT_RAW:-0}" = 1 ]; then
   def=$HOME/.local/share/grabbit/$box
   [ -n "$box" ] && [ "${GRABBIT_HOME%/}" = "$def" ] || {
     echo "grabbit-run: raw mode works only on environments in $HOME/.local/share/grabbit (not $GRABBIT_HOME)" >&2; exit 1; }
-  case ${GRABBIT_GEN:-} in
-    '') g=current ;;
-    "$def"/gens/*) g=${GRABBIT_GEN#"$def"/gens/} ;;
+  g=
+  case $R in
+    "$def"/gens/*) g=${R#"$def"/gens/} ;;
   esac
-  case ${g:-x} in current) ;; *[!0-9]*)
+  case ${g:-} in ''|*[!0-9]*)
     echo "grabbit-run: raw mode works only on generations in $def/gens" >&2; exit 1 ;; esac
   hargs=(--box "$box")
   for v in TERM COLORTERM DISPLAY WAYLAND_DISPLAY XDG_RUNTIME_DIR XDG_SESSION_TYPE QT_QPA_PLATFORM; do
     [ -n "${!v:-}" ] && hargs+=(--env "$v=${!v}")
   done
   [ -n "${TERMINFO:-}" ] && hargs+=(--terminfo "$TERMINFO")
-  # Installed setuid root (install -o root -g <your group> -m 4750): no doas/sudo, no rule.
+  # A setuid installation is already authorized by its file permissions.
   [ -u "$H" ] && exec "$H" "${hargs[@]}" "$g" "$cwd" -- "$@"
   [ -n "${elev:-}" ] || elev=${elevate:-}
   [ -n "$elev" ] || if command -v doas >/dev/null; then elev=doas; else elev=sudo; fi
   case $elev in doas|sudo) ;; *) echo "grabbit-run: elevate= must be doas or sudo" >&2; exit 1 ;; esac
   exec "$elev" "$H" "${hargs[@]}" "$g" "$cwd" -- "$@"
 fi
+
+if [ -x /usr/bin/bwrap ]; then B=/usr/bin/bwrap
+else B=$(command -v bwrap) || { echo "grabbit-run: bwrap not found" >&2; exit 1; }
+fi
+gid=$(id -g) user=$(id -un)
+if ! read -r su sc < <(read_subids /etc/subuid "$uid") ||
+   ! read -r sg gc < <(read_subids /etc/subgid "$gid"); then
+  echo "grabbit-run: no usable /etc/subuid and /etc/subgid entries for $user" >&2
+  exit 1
+fi
+# Inner 0..uid-1 and uid+1.. go to the subordinate range; inner uid stays your uid.
+MAP=(--map-users="0:$su:$uid" --map-users="$uid:$uid:1"
+     --map-users="$((uid+1)):$((su+uid+1)):$((sc-uid-1))")
+[ "$gid" = 0 ] || MAP+=(--map-groups="0:$sg:$gid")
+MAP+=(--map-groups="$gid:$gid:1" --map-groups="$((gid+1)):$((sg+gid+1)):$((gc-gid-1))")
 # GRABBIT_PKG_LISTS: package indexes shared across generations instead of copied into each
 # one, bound at GRABBIT_LISTS_AT (default apt's; pacman: /var/lib/pacman/sync).
 lists_at=${GRABBIT_LISTS_AT:-/var/lib/apt/lists}

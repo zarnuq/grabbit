@@ -7,9 +7,10 @@ raw-mode helper.
 
 It installs two kinds of things:
 
-- **Single tools** from GitHub releases, npm, PyPI, crates.io or any JSON "latest version"
-  feed. Each version is unpacked into `~/.local/share/grabbit/<name>/<version>`.
-- **Distro environments**, such as Kali (apt), Arch (pacman) or Alpine (apk). The image's packages plus the
+- **Single tools** from GitHub, GitLab, Codeberg or Forgejo releases, npm, PyPI, crates.io,
+  Go modules, RubyGems or any JSON "latest version" feed. Each version is unpacked into `~/.local/share/grabbit/<name>/<version>`.
+- **Distro environments**, such as Kali (apt), Arch (pacman), Alpine (apk), Void (xbps) or
+  Fedora (dnf). The image's packages plus the
   ones you list are built into a root filesystem with numbered generations you can roll back,
   like a Nix profile. The listed packages' commands run sandboxed through bubblewrap, as if
   they were installed on the host.
@@ -52,7 +53,11 @@ arch:                       # an environment, from the arch module
 ```
 
 ```sh
+grabbit sync --dry-run    # preview what sync would change
 grabbit sync              # make the disk match
+grabbit why nc            # which package or environment provides a command
+grabbit list              # every package, its source and installed version
+grabbit remove npm:prettier   # out of packages.yaml, then sync
 grabbit search            # full-screen picker over every source
 grabbit update            # newest versions, then sync
 grabbit env arch rollback # back to the previous arch generation

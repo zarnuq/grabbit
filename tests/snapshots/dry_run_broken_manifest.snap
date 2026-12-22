@@ -1,0 +1,10 @@
+---
+source: tests/cli.rs
+expression: "text.join(\"\\n\\n\")"
+---
+$ grabbit sync --dry-run
+exit: 1
+--- stderr
+error: [ROOT]/config/grabbit/packages.yaml: github.x: unknown field `bogus`, expected one of `src`, `asset`, `version`, `url`, `hash`, `build`, `bin`, `testcmd`, `libs`, `dest`, `hold`
+--- store
+bin/

@@ -48,6 +48,8 @@ pub enum Change<'a> {
     Up(&'a str, &'a str),
     Gone,
     Failed(&'a str),
+    /// `hold: true` kept this version
+    Held(&'a str),
 }
 
 pub fn pkg_line(name: &str, width: usize, c: Change) -> String {
@@ -57,6 +59,7 @@ pub fn pkg_line(name: &str, width: usize, c: Change) -> String {
         Change::Up(a, b) => format!("  {} {name:<width$} {} → {}", yellow("↑"), dim(a), yellow(b)),
         Change::Gone => format!("  {} {}", red("-"), red(name)),
         Change::Failed(e) => format!("  {} {name:<width$} {}", red("✗"), red(e)),
+        Change::Held(v) => format!("  {} {name:<width$} {v} {}", yellow("="), dim("(held)")),
     }
 }
 

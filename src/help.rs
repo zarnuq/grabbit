@@ -19,14 +19,16 @@ const fn cmd(name: &'static str, usage: &'static str, about: &'static str) -> Cm
 }
 
 pub const TOP: &[Cmd] = &[
-    cmd("sync", "", "Install what packages.yaml lists at the locked versions, remove the rest"),
+    Cmd { opts: &[("--dry-run", "Preview sync using local state without downloads or writes"), HELP], ..cmd("sync", "[OPTIONS]", "Install what packages.yaml lists at the locked versions and remove the rest") },
     Cmd {
         args: &[("[PACKAGE]...", "Packages or environments to update [default: all]; a package in an environment rebuilds that environment")],
         ..cmd("update", "[PACKAGE]...", "Move packages to the newest upstream version, then sync")
     },
     Cmd { opts: &[("--notify", "Also send a desktop notification"), HELP], ..cmd("check", "[OPTIONS]", "List packages with a newer upstream version") },
+    cmd("doctor", "", "Check local dependencies, the store, and environment setup"),
+    Cmd { args: &[("<COMMAND>", "Command name to trace")], ..cmd("why", "<COMMAND>", "Show the active provider of a command and other available providers") },
     Cmd {
-        args: &[("<NAME>", "An environment: a packages.yaml section other than github, npm, pypi, cargo and feed")],
+        args: &[("<NAME>", "An environment: a packages.yaml section that is not a source (github, npm, ...)")],
         ..cmd("env", "<NAME> <COMMAND>", "Manage a distro environment (Kali, Arch, ...) and its generations")
     },
     Cmd {
@@ -35,6 +37,15 @@ pub const TOP: &[Cmd] = &[
         ..cmd("search", "[OPTIONS] [QUERY]", "Search npm, PyPI, crates.io, the AUR and every environment's repos")
     },
     Cmd { args: &[("<SOURCE:NAME>", "As grabbit search shows it, e.g. npm:prettier or arch:aur/termius; lib:NAME adds a Python library to the pypi libs list; appimage:OWNER/REPO adds a GitHub AppImage; flathub:APP.ID adds a Flathub app")], ..cmd("add", "<SOURCE:NAME>", "Add a package to packages.yaml, then sync") },
+    Cmd {
+        args: &[("<SOURCE:NAME>", "The section and id (npm:prettier, kali:nmap), or the packages.yaml key; lib:NAME removes a Python library from the libs list")],
+        ..cmd("remove", "<SOURCE:NAME>", "Remove a package from packages.yaml, then sync")
+    },
+    cmd("list", "", "List packages.yaml's packages and their installed versions"),
+    Cmd {
+        args: &[("<NAME>", "A packages.yaml key, SOURCE:NAME, or an environment package (kali/nmap, or nmap)")],
+        ..cmd("info", "<NAME>", "Show a package's source, hold, locked version, hash, store dir, commands and dest")
+    },
     cmd("help", "[COMMAND]...", "Print this message or the help of the given subcommand(s)"),
 ];
 
@@ -51,6 +62,7 @@ pub const ENV: &[Cmd] = &[
     },
     Cmd { args: &[("[N]", "Generation to make current [default: the previous one]")], ..cmd("rollback", "[N]", "Go back to an earlier generation") },
     cmd("list", "", "List generations [aliases: ls]"),
+    Cmd { args: &[("<COMMAND>...", "Command and arguments to pass to the selected environment")], ..cmd("run", "-- <COMMAND>...", "Run a command inside the current generation, including unexported commands") },
     Cmd {
         args: &[("[A]", "Older generation [default: the one before B]"), ("[B]", "Newer generation [default: current]")],
         ..cmd("diff", "[A] [B]", "Show config and package changes between two generations")

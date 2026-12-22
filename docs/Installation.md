@@ -21,7 +21,7 @@ export PATH="$HOME/.local/share/grabbit/bin:$PATH"
 | For | Needs |
 |---|---|
 | everything | `curl`, `tar`, `unzip`, `sha256sum` |
-| npm / pypi / cargo entries | `npm`, `python3`, `cargo` |
+| npm / pypi / cargo / go / gem entries | `npm`, `python3`, `cargo`, `go`, `gem` (ruby) |
 | environments | `bwrap`, `unshare`, `hardlink`, and entries for you in `/etc/subuid` and `/etc/subgid` |
 | `flathub:` entries | `flatpak` from your distro's packages |
 | AppImages | nothing extra: no FUSE, no libappimage |

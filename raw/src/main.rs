@@ -1,5 +1,5 @@
 //! grabbit-raw: the root helper for grabbit raw mode. Installed either setuid root
-//! (`install -o root -g <user's group> -m 4750`: no doas/sudo rule needed; the caller is the
+//! (`install -o root -g <authorized group> -m 4750`: the caller is the
 //! real uid) or plain root-owned and run through doas or sudo.
 //!
 //!   [doas|sudo] grabbit-raw [--env NAME=VALUE]... [--terminfo DIR] --box ENV <generation|current> <cwd> -- <cmd> [args...]
@@ -10,9 +10,9 @@
 //!
 //! Invariant: the generation is writable by the user, so nothing from it is executed,
 //! loaded or parsed while this process has more than those three capabilities. Everything
-//! privileged (user lookup, mounts, pivot_root) uses host files only, through syscalls; this
-//! binary is static, so no loader or NSS module from the rootfs is ever opened. Privileges
-//! are dropped before the single execve into the rootfs. The generation is chosen by
+//! privileged (user lookup, mounts, pivot_root) uses host files only. A dynamic build uses
+//! the host loader, and user lookup finishes before the pivot. Privileges are dropped before
+//! the single execve into the rootfs. The generation is chosen by
 //! number under the caller's own ~/.local/share/grabbit/<ENV> (a grabbit environment), never by
 //! path. ENV is a plain name; the caller owns that directory either way.
 

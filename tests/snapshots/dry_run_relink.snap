@@ -1,0 +1,15 @@
+---
+source: tests/cli.rs
+expression: "text.join(\"\\n\\n\")"
+---
+$ grabbit sync --dry-run
+exit: 0
+--- stdout
+remove two (absent from packages.yaml)
+relink tool -> [ROOT]/data/grabbit/one/1/tool
+--- store
+bin/tool -> [ROOT]/data/grabbit/two/1/tool
+one/1/.grabbit-ok
+one/1/tool
+two/1/.grabbit-ok
+two/1/tool

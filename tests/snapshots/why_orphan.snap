@@ -1,0 +1,14 @@
+---
+source: tests/cli.rs
+expression: "text.join(\"\\n\\n\")"
+---
+$ grabbit why demo
+exit: 0
+--- stdout
+demo: store entry demo (outside the current manifest or lock)
+  profile: [ROOT]/data/grabbit/bin/demo -> [ROOT]/data/grabbit/demo/1/demo
+  first executable on PATH: [ROOT]/data/grabbit/bin/demo
+--- store
+bin/demo -> [ROOT]/data/grabbit/demo/1/demo
+demo/1/.grabbit-ok
+demo/1/demo

@@ -2,11 +2,13 @@ Modules are built-in distro presets. A section named after one uses it, and `mod
 
 | Module | backend | image | sources | packages |
 |---|---|---|---|---|
-| `kali` | apt | `kalilinux/kali-last-release` | `kali-last-snapshot` | `kali-menu`, `qt6-wayland` |
+| `kali` | apt | `kalilinux/kali-last-release` | `kali-last-snapshot` | `kali-menu` |
 | `debian` | apt | `debian:stable-slim` | stable, stable-updates, stable-security | |
 | `ubuntu` | apt | `ubuntu:24.04` | noble, noble-updates, noble-security | |
 | `arch` | pacman | `archlinux:base` | `geo.mirror.pkgbuild.com` | |
 | `alpine` | apk | `alpine:latest` | the image's own | |
+| `void` | xbps | `ghcr.io/void-linux/void-glibc:latest` | the image's own | |
+| `fedora` | dnf | `fedora:latest` | the image's own (dnf takes no `sources`) | |
 
 ```yaml
 arch:                    # the arch module, as is
@@ -29,5 +31,7 @@ mine:
 ```
 
 - A section that sets its own `image` should usually set `sources` too, since the module's sources belong to its own image.
-- To keep a key empty, write it empty: `sources: []` keeps the image's own repositories (pacman and apk).
+- To keep a key empty, write it empty: `sources: []` keeps the image's own repositories (pacman, apk and xbps).
 - A module's packages are added unless you list them yourself. `module: none` drops them too.
+- A top-level `defaults:` section comes between the two: a section's own setting wins over `defaults:`, which wins over the module.
+- The Qt Wayland plugin and the GPU's OpenCL driver come from the host, not a module: see [Graphical apps](Environments.md#graphical-apps).

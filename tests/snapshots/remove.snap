@@ -1,0 +1,48 @@
+---
+source: tests/cli.rs
+expression: "text.join(\"\\n\\n\")"
+---
+$ grabbit remove nope:x
+exit: 1
+--- stderr
+error: nope:x is not in packages.yaml (grabbit list shows what is)
+--- store
+.lock
+bin/gone -> [ROOT]/data/grabbit/gone/2/gone
+bin/keep -> [ROOT]/data/grabbit/keep/1/keep
+gone/2/.grabbit-ok
+gone/2/gone
+keep/1/.grabbit-ok
+keep/1/keep
+
+
+$ grabbit remove
+exit: 1
+--- stderr
+error: give one SOURCE:NAME, as grabbit list shows it
+
+Usage: grabbit remove <SOURCE:NAME>
+
+For more information, try '--help'.
+--- store
+.lock
+bin/gone -> [ROOT]/data/grabbit/gone/2/gone
+bin/keep -> [ROOT]/data/grabbit/keep/1/keep
+gone/2/.grabbit-ok
+gone/2/gone
+keep/1/.grabbit-ok
+keep/1/keep
+
+
+$ grabbit remove github:owner/gone
+exit: 0
+--- stderr
+==> removed gone from [ROOT]/config/grabbit/packages.yaml
+:: github (1) ✓ up to date
+:: removed (no longer in packages.yaml)
+  - gone
+--- store
+.lock
+bin/keep -> [ROOT]/data/grabbit/keep/1/keep
+keep/1/.grabbit-ok
+keep/1/keep

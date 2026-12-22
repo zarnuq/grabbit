@@ -1,0 +1,119 @@
+---
+source: tests/cli.rs
+expression: "text.join(\"\\n\\n\")"
+---
+$ grabbit --help
+exit: 0
+--- stdout
+Declarative user-level package manager for tools that live outside your distro
+
+Usage: grabbit [OPTIONS] <COMMAND>
+
+Commands:
+  sync    Install what packages.yaml lists at the locked versions and remove the rest
+  update  Move packages to the newest upstream version, then sync
+  check   List packages with a newer upstream version
+  doctor  Check local dependencies, the store, and environment setup
+  why     Show the active provider of a command and other available providers
+  env     Manage a distro environment (Kali, Arch, ...) and its generations
+  search  Search npm, PyPI, crates.io, the AUR and every environment's repos
+  add     Add a package to packages.yaml, then sync
+  remove  Remove a package from packages.yaml, then sync
+  list    List packages.yaml's packages and their installed versions
+  info    Show a package's source, hold, locked version, hash, store dir, commands and dest
+  help    Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help     Print help
+  -V, --version  Print version
+--- store
+bin/
+
+
+$ grabbit help sync
+exit: 0
+--- stdout
+Install what packages.yaml lists at the locked versions and remove the rest
+
+Usage: grabbit sync [OPTIONS]
+
+Options:
+      --dry-run  Preview sync using local state without downloads or writes
+  -h, --help     Print help
+--- store
+bin/
+
+
+$ grabbit doctor --help
+exit: 0
+--- stdout
+Check local dependencies, the store, and environment setup
+
+Usage: grabbit doctor
+
+Options:
+  -h, --help  Print help
+--- store
+bin/
+
+
+$ grabbit why --help
+exit: 0
+--- stdout
+Show the active provider of a command and other available providers
+
+Usage: grabbit why <COMMAND>
+
+Arguments:
+  <COMMAND>  Command name to trace
+
+Options:
+  -h, --help  Print help
+--- store
+bin/
+
+
+$ grabbit env --help
+exit: 0
+--- stdout
+Manage a distro environment (Kali, Arch, ...) and its generations
+
+Usage: grabbit env <NAME> <COMMAND>
+
+Commands:
+  init       Bootstrap generation 0 from the image, then build
+  bootstrap  Just the image and its package indexes, for search: no packages needed
+  switch     Build a generation from packages.yaml, run its testcmds, make it current
+  update     Rebuild with the newest packages; keep it only if something changed
+  rollback   Go back to an earlier generation
+  list       List generations [aliases: ls]
+  run        Run a command inside the current generation, including unexported commands
+  diff       Show config and package changes between two generations
+  gc         Delete old generations, their logs and unused downloads
+  plan       Show what installing packages would pull in
+  search     Find which package provides a command
+  help       Print this message or the help of the given subcommand
+
+Arguments:
+  <NAME>  An environment: a packages.yaml section that is not a source (github, npm, ...)
+
+Options:
+  -h, --help  Print help
+--- store
+bin/
+
+
+$ grabbit env x run --help
+exit: 0
+--- stdout
+Run a command inside the current generation, including unexported commands
+
+Usage: grabbit env <NAME> run -- <COMMAND>...
+
+Arguments:
+  <COMMAND>...  Command and arguments to pass to the selected environment
+
+Options:
+  -h, --help  Print help
+--- store
+bin/

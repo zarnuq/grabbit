@@ -1,0 +1,83 @@
+---
+source: tests/cli.rs
+expression: "text.join(\"\\n\\n\")"
+---
+$ grabbit list
+exit: 0
+--- stdout
+github:
+  demo       1              owner/demo (held to 1)
+  new        not installed  owner/new
+npm:
+  semver     not installed  semver (held)
+alpine (environment, not built):
+  jq         not installed
+--- store
+bin/demo -> [ROOT]/data/grabbit/demo/1/demo
+demo/1/.grabbit-ok
+demo/1/demo
+
+
+$ grabbit info demo
+exit: 0
+--- stdout
+demo
+  source:   github owner/demo
+  hold:     1 (newest 1.x)
+  version:  1
+  url:      https://example.invalid/demo
+  store:    [ROOT]/data/grabbit/demo/1
+  commands: demo
+--- store
+bin/demo -> [ROOT]/data/grabbit/demo/1/demo
+demo/1/.grabbit-ok
+demo/1/demo
+
+
+$ grabbit info github:owner/new
+exit: 0
+--- stdout
+new
+  source:   github owner/new
+  version:  not installed (grabbit sync installs it)
+--- store
+bin/demo -> [ROOT]/data/grabbit/demo/1/demo
+demo/1/.grabbit-ok
+demo/1/demo
+
+
+$ grabbit info jq
+exit: 0
+--- stdout
+alpine/jq
+  source:   environment alpine (apk backend)
+  version:  not built (grabbit sync builds it)
+  commands: grabbit why CMD, or grabbit env alpine search CMD
+--- store
+bin/demo -> [ROOT]/data/grabbit/demo/1/demo
+demo/1/.grabbit-ok
+demo/1/demo
+
+
+$ grabbit info nope
+exit: 1
+--- stderr
+error: nope is not in packages.yaml (grabbit list shows what is)
+--- store
+bin/demo -> [ROOT]/data/grabbit/demo/1/demo
+demo/1/.grabbit-ok
+demo/1/demo
+
+
+$ grabbit info
+exit: 1
+--- stderr
+error: give one package
+
+Usage: grabbit info <NAME>
+
+For more information, try '--help'.
+--- store
+bin/demo -> [ROOT]/data/grabbit/demo/1/demo
+demo/1/.grabbit-ok
+demo/1/demo

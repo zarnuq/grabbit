@@ -1,0 +1,36 @@
+---
+source: src/env_pkg.rs
+expression: conf_body(&ctx.render())
+---
+image='kalilinux/kali-last-release'
+sources=(
+  'deb http://x kali main'
+)
+minimal=1
+recommends=0
+exclude=(
+)
+keep=3
+auto_gc=1
+elevate=''
+packages=(
+  'nmap'
+  'certipy-ad'
+)
+exports=(
+  'nmap'
+  'certipy=certipy-ad'
+)
+raw=(
+  'nmap'
+)
+binds=(
+)
+smoke=(
+  'python3 -c '\''import impacket'\'''
+  'nmap --version'
+)
+hooks=(
+)
+display='x11'
+gpu='nvidia'

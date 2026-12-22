@@ -1,0 +1,150 @@
+---
+source: tests/cli.rs
+expression: "text.join(\"\\n\\n\")"
+---
+$ grabbit 
+exit: 2
+--- stderr
+Declarative user-level package manager for tools that live outside your distro
+
+Usage: grabbit [OPTIONS] <COMMAND>
+
+Commands:
+  sync    Install what packages.yaml lists at the locked versions and remove the rest
+  update  Move packages to the newest upstream version, then sync
+  check   List packages with a newer upstream version
+  doctor  Check local dependencies, the store, and environment setup
+  why     Show the active provider of a command and other available providers
+  env     Manage a distro environment (Kali, Arch, ...) and its generations
+  search  Search npm, PyPI, crates.io, the AUR and every environment's repos
+  add     Add a package to packages.yaml, then sync
+  remove  Remove a package from packages.yaml, then sync
+  list    List packages.yaml's packages and their installed versions
+  info    Show a package's source, hold, locked version, hash, store dir, commands and dest
+  help    Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help     Print help
+  -V, --version  Print version
+--- store
+bin/
+
+
+$ grabbit frobnicate
+exit: 2
+--- stderr
+error: unrecognized subcommand 'frobnicate'
+
+Usage: grabbit [OPTIONS] <COMMAND>
+
+For more information, try '--help'.
+--- store
+bin/
+
+
+$ grabbit sync --bogus
+exit: 1
+--- stderr
+error: unexpected argument '--bogus'
+
+Usage: grabbit sync [--dry-run]
+
+For more information, try '--help'.
+--- store
+bin/
+
+
+$ grabbit sync --dry-run extra
+exit: 1
+--- stderr
+error: unexpected argument 'extra'
+
+Usage: grabbit sync [--dry-run]
+
+For more information, try '--help'.
+--- store
+bin/
+
+
+$ grabbit doctor extra
+exit: 1
+--- stderr
+error: unexpected argument 'extra'
+
+Usage: grabbit doctor
+
+For more information, try '--help'.
+--- store
+bin/
+
+
+$ grabbit why
+exit: 1
+--- stderr
+error: give one command name
+
+Usage: grabbit why COMMAND
+
+For more information, try '--help'.
+--- store
+bin/
+
+
+$ grabbit why a b
+exit: 1
+--- stderr
+error: give one command name
+
+Usage: grabbit why COMMAND
+
+For more information, try '--help'.
+--- store
+bin/
+
+
+$ grabbit why dir/cmd
+exit: 1
+--- stderr
+error: give one command name
+
+Usage: grabbit why COMMAND
+
+For more information, try '--help'.
+--- store
+bin/
+
+
+$ grabbit why ..
+exit: 1
+--- stderr
+error: give one command name
+
+Usage: grabbit why COMMAND
+
+For more information, try '--help'.
+--- store
+bin/
+
+
+$ grabbit env kali run --
+exit: 1
+--- stderr
+error: give a command after --
+
+Usage: grabbit env <NAME> run -- <COMMAND>...
+
+For more information, try '--help'.
+--- store
+bin/
+
+
+$ grabbit env nope run -- true
+exit: 1
+--- stderr
+error: unrecognized environment 'nope'
+
+Usage: grabbit env <NAME> run -- <COMMAND>...
+
+For more information, try '--help'.
+--- store
+bin/

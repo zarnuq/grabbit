@@ -1,0 +1,20 @@
+---
+source: tests/cli.rs
+expression: "text.join(\"\\n\\n\")"
+---
+$ grabbit sync --dry-run
+exit: 0
+--- stdout
+resolve and install pending (version determined during sync)
+remove demo (absent from packages.yaml)
+link grabbit-run -> [ROOT]/data/grabbit/.grabbit-run
+unlink demo
+env alpine: initialize from alpine:latest and build (no base generation)
+env alpine: refresh live.conf snapshot
+--- store
+bin/demo -> [ROOT]/data/grabbit/demo/1/demo
+bin/keep -> [ROOT]/data/grabbit/keep/2/keep
+demo/1/.grabbit-ok
+demo/1/demo
+keep/2/.grabbit-ok
+keep/2/keep

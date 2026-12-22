@@ -15,6 +15,12 @@ cargo build --release && cargo clippy --release && cargo test --release
 install -m755 target/release/grabbit ~/.local/bin/grabbit   # clippy and test don't rebuild target/release
 ```
 
+- Tests: `tests/cli.rs` snapshots whole CLI transcripts (`tests/snapshots/`, insta), unit and
+  property tests live in `src/` (`src/snapshots/` holds the rendered env config), and
+  `tests/env_live.rs` builds a real Alpine env (`#[ignore]`). `cargo vtest` prints every
+  transcript, `cargo livetest` runs the live tier. After a deliberate output change rerun with
+  `INSTA_UPDATE=always` and read the snapshot diff: a `rendered_config_snapshot` change
+  rebuilds every user's environments. Shared fixture: `tests/common/mod.rs`.
 - Verify through the real entry point (`grabbit sync`, `grabbit env <name> ...`), not only
   through unit tests.
 - Test an environment against throwaway XDG dirs: put a wrapper script in the scratchpad that
@@ -27,13 +33,13 @@ install -m755 target/release/grabbit ~/.local/bin/grabbit   # clippy and test do
 ## Invariants
 
 - **No accidental Kali rebuild.** The rendered environment config (`render()`, saved as
-  `live.conf` and per generation as `cyber.conf`) decides whether `sync` rebuilds. An unchanged
+  `live.conf` and per generation as `gen.conf`) decides whether `sync` rebuilds. An unchanged
   `kali:` section must render byte-identically, comment lines aside: `conf_body` ignores
   them. New settings render only when they're set, the way `backend=` appears only for
   non-apt environments. A rebuild of the real Kali environment takes many minutes and about
   7 GB.
 - **Metadata by rename.** Generations share inodes, except `etc`, `var`, `root` and
-  `cyber.*`. Write generation metadata by rename (`put`), never in place.
+  `gen.*` (older stores: `cyber.*`, which `migrate_meta_names` renames). Write generation metadata by rename (`put`), never in place.
 - **Failed builds leave nothing.** A failed build must leave `current` and `bin` unchanged.
   `SwitchGuard` removes `N.tmp` and `bin.new`.
 - **Unquoted shell input.** Package names reach `apt-get install`, `pacman -S` and apk's world file unquoted.
@@ -56,8 +62,25 @@ install -m755 target/release/grabbit ~/.local/bin/grabbit   # clippy and test do
 ## Where things are
 
 - `src/main.rs`
-  - `load_manifest`: the YAML sections. `github`, `npm`, `pypi`, `cargo` and `feed` are
-    sources; any other section is an environment.
+  - `load_manifest`: the YAML sections. `SOURCES` (github, gitlab, codeberg, forgejo, appimage,
+    flathub, npm, pypi, cargo, go, gem, feed) are sources, ids checked by `source_id_ok`; any
+    other section is an environment. A new source also goes in `env_pkg::RESERVED`.
+  - Forges: `release` fetches a release from any of `FORGES` and normalises it to GitHub's
+    shape (`tag_name`, `assets[].browser_download_url`, `tarball_url`), so `pick_asset`,
+    `asset` and `build` are shared. GitLab maps `assets.links`; `GITHUB_TOKEN` only reaches
+    api.github.com.
+  - go: `resolve` walks the package path up with `go list -m -json P@latest` (the user's
+    GOPROXY/GOPRIVATE; only "no matching versions"/"not found" walks up); `install` runs
+    `go install PATH@V`; both through `go_cmd` (module cache `<store>/.go`, `-modcacherw`).
+    GitLab ids are gitlab.com only: a dotted first part is a legal group name, never a host. gem: `gem install --install-dir`,
+    then sh shims (`GEM_HOME`) for the gemspec's own `executables` (`gem_executables`).
+  - `hold` (`Hold::Keep` / `Hold::Prefix`): not in `install_spec`, so editing a hold never
+    reinstalls. `sync_one` treats a refresh of a Keep as held (`ui::Change::Held`) and
+    re-resolves a lock outside a prefix; `resolve` picks the prefix's newest from each
+    source's version list (`newest_held`, numeric-aware `version_key`).
+  - `remove` (main.rs) maps SOURCE:ID or a key to the YAML key and calls
+    `search::remove_from_yaml` (the key's line plus everything more indented) or
+    `remove_lib_from_yaml`; `save_edit` checks the result loads before renaming it over.
   - The package sources, `sync_one`, `update`, `check`, and `prune`, which skips environment
     store dirs, `bin` and dot-entries.
   - `refresh_profile` builds the profile and removes legacy links from `$XDG_BIN_HOME`.
@@ -70,6 +93,7 @@ install -m755 target/release/grabbit ~/.local/bin/grabbit   # clippy and test do
     `<list hash>-<pins hash>`, so an edited list re-resolves on plain `sync`. Install is
     `pip install --no-deps <pins>`. `python`/`python3` link to sh shims (a symlinked venv python
     doesn't find its venv). Every pypi venv uses `/usr/bin/python3` (`PYTHON`), never PATH's.
+- `src/list.rs`: `grabbit list` and `info`, read-only like `why`.
 - `src/search.rs`: `grabbit search` and `add`. Every source returns `Hit`s; remotes (npm,
   crates.io, PyPI exact name, the AUR per pacman env) run in scoped threads with a curl
   timeout and an hour's cache; environments use `Ctx::search_pkgs` (`apt-cache search` +
@@ -104,7 +128,7 @@ install -m755 target/release/grabbit ~/.local/bin/grabbit   # clippy and test do
   too) that dir's id unless an entry lists it, and a failed uninstall keeps the dir for a retry. Search posts to `flathub.org/api/v2/search`; `Hit::bare` is the id's last part,
   grouping is case-insensitive, and `Hit::key` (lowercase spec) checks the listed set.
   Tested only against a stub `flatpak` (no flatpak on the host yet).
-- Modules: `env_pkg::MODULES` (kali, debian, ubuntu, arch, alpine), applied in `load_manifest`
+- Modules: `env_pkg::MODULES` (kali, debian, ubuntu, arch, alpine, void, fedora), applied in `load_manifest`
   by section name or `module:` (`none` disables): its YAML `settings` fill keys the section
   lacks, its `packages` are added unless listed.
 - Locale and fonts: `host_locales()` (`LOCALE_VARS` minus C/POSIX) goes into `render` (but
@@ -112,7 +136,21 @@ install -m755 target/release/grabbit ~/.local/bin/grabbit   # clippy and test do
   `/usr/lib/locale/<lang>.<normcodeset>` (apt adds `locales` for the definitions) and makes
   the `/usr/local/share/fonts/host` mount point. The runner keeps your LANG/LC_* only when
   every one has its dir (or `$R/etc/alpine-release`), else `LC_ALL=C.UTF-8` (also for C/POSIX), and ro-binds
-  `/usr/share/fonts` there outside builds and raw mode.
+  `/usr/share/fonts` there outside builds and raw mode (and `/usr/share/{themes,icons}` onto
+  `/usr/local/share/{themes,icons}`, mount points made by FIXUPS).
+- `defaults:` (top-level, in RESERVED): settings for every env, applied in `load_manifest`
+  after the section's own and before the module's; `packages`/`module` are refused there.
+- Host extras: `Ctx::host_extras()` gives `trigger extra` lines from `display` (auto =
+  `WAYLAND_DISPLAY`), the host `QT_QPA_PLATFORMTHEME=qt6ct` and `gpu` (auto = `host_gpus()`,
+  PCI vendor ids in /sys/class/drm). Build env `EXTRAS`; each APPLY installs an extra whose
+  trigger got installed (pacman marks them explicit). Rendered as `extras=()`, which
+  `conf_body` drops like `locales=()`. `display`/`gpu` render only when not `auto`, so old
+  configs don't rebuild. The runner reads `display` from gen.runtime: x11 unsets
+  WAYLAND_DISPLAY, else sets `ELECTRON_OZONE_PLATFORM_HINT=auto` on Wayland.
+- Host commands win: `populate_bins` skips a name the host has in /usr/bin, /bin, /usr/sbin or
+  /sbin unless it is a listed package's name or under its `bin:` (logged as "left to the host").
+- `glob_path` (main.rs): `*` in a `bin` path component, numeric-aware newest match. Feed
+  `asset`: finds the file in a GitHub-style `assets` array, replacing `url`/`hash`.
 - `src/env_pkg.rs`
   - `Ctx` holds one environment. `render` writes its config.
   - `build_bins` (with `linked_cmds`) decides the exported commands.
@@ -138,8 +176,19 @@ install -m755 target/release/grabbit ~/.local/bin/grabbit   # clippy and test do
     `search by=provides`). Everything installs `--asdeps`; the explicit marking and the
     `-Qdttq` orphan sweep then drop base-devel and makedepends. `pkg_name` maps a listed spec
     (`aur/x`, `repo/x`, apt `x=ver`) to the installed name.
-  - Also `gc_locked`, `plan`, `search` (apt Contents index, or `pacman -F`) and the Docker
-    Hub pull.
+  - Also `gc_locked`, `plan`, `search` (apt Contents index, `pacman -F`, apk `cmd:` provides,
+    dnf filelists via `search_repo_files`; xbps has no file index, so a name search) and the
+    image pull: `image_ref` gives (registry, repo, tag), Docker Hub by default; any other
+    registry's anonymous token comes from its `/v2/` WWW-Authenticate challenge (`hub_token`).
+  - xbps (Void, ghcr.io image): `XBPS_BOOT` (sh: sources, `xbps-install -Syu xbps`, bash) then
+    `XBPS_APPLY`, which also installs util-linux and findutils (the base has neither) and marks
+    auto/manual with `xbps-pkgdb`; indexes stay in the generation's own /var/db/xbps, only
+    /var/cache/xbps is shared. dnf (Fedora): `DNF_APPLY` with keepcache and filelists into
+    the shared /var/cache/libdnf5 (packages under `<repo>/packages/`), `dnf mark` for reasons;
+    `sources` are refused. `USER_SETUP` falls back to writing /etc/passwd and /etc/group.
+- `src/preview.rs` (`sync --dry-run`, plus `Ctx::preview_sync`), `src/doctor.rs`, `src/why.rs`:
+  read-only, no write guard. `doctor` exits nonzero on a problem or a skipped check (lock held).
+  `env NAME run -- CMD` is split off in `cli()` before option parsing and execs the runner.
 - `src/ui.rs`: status output on stderr, coloured when it is a terminal (`NO_COLOR` turns it
   off). `sync` and `update` print one list per source (`✓` same, `+` new, `↑` old → new,
   `-` removed, `✗` failed), then each environment. A group with no changes is one

@@ -1,0 +1,12 @@
+---
+source: tests/cli.rs
+expression: "text.join(\"\\n\\n\")"
+---
+$ grabbit sync --dry-run
+exit: 0
+--- stdout
+Nothing to do
+--- store
+bin/demo -> [ROOT]/data/grabbit/demo/1/demo
+demo/1/.grabbit-ok
+demo/1/demo

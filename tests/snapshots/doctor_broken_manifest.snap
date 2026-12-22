@@ -1,0 +1,13 @@
+---
+source: tests/cli.rs
+expression: "text.join(\"\\n\\n\")"
+---
+$ grabbit doctor
+exit: 1
+--- stdout
+problem  [ROOT]/config/grabbit/packages.yaml: github.x: unknown field `bogus`, expected one of `src`, `asset`, `version`, `url`, `hash`, `build`, `bin`, `testcmd`, `libs`, `dest`, `hold`
+         Fix: correct packages.yaml (keys are in Configuration.md), then run grabbit doctor again
+--- stderr
+error: doctor stopped: the other checks need a readable packages.yaml
+--- store
+bin/

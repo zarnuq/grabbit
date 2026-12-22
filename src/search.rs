@@ -449,6 +449,70 @@ fn insert_entry(text: &str, section: &str, entry: &str, is_env: bool) -> Res<Str
     Ok(out.join("\n") + "\n")
 }
 
+/// The key a YAML block-mapping line starts, unquoted: `  name:`, `  "a/b": x` -> `a/b`.
+fn line_key(l: &str) -> Option<&str> {
+    let t = l.trim_start();
+    for q in ['"', '\''] {
+        if let Some(r) = t.strip_prefix(q) {
+            let (k, rest) = r.split_once(q)?;
+            return rest.starts_with(':').then_some(k);
+        }
+    }
+    // the first colon a space or the line's end follows: `jq=1:1.6-1:` and `libc6:i386:` are keys
+    let i = t.match_indices(':').map(|(i, _)| i).find(|&i| t[i + 1..].is_empty() || t[i + 1..].starts_with([' ', '\t', '\r', '\n']))?;
+    Some(t[..i].trim_end())
+}
+
+/// Remove `key` from `section` (or from its `packages:` for an environment), with every line
+/// more indented than it, so `name:\n    src: x\n    bin: [y]` goes whole. Comments and
+/// layout elsewhere stay. Only block style: an inline section is left for editing by hand.
+pub fn remove_from_yaml(text: &str, section: &str, key: &str, is_env: bool) -> Res<String> {
+    let (bom, text) = match text.strip_prefix('\u{feff}') {
+        Some(t) => ("\u{feff}", t),
+        None => ("", text),
+    };
+    let lines: Vec<&str> = text.split_inclusive('\n').collect();
+    let indent = |l: &str| l.len() - l.trim_start_matches(' ').len();
+    let blank = |l: &str| l.trim().is_empty() || l.trim_start().starts_with('#');
+    // the end of the block a line at `ind` opens: the next line at `ind` or less
+    let block_end = |start: usize, ind: usize| (start + 1..lines.len()).find(|&i| !blank(lines[i]) && indent(lines[i]) <= ind).unwrap_or(lines.len());
+    let block_head = |i: usize, what: &str| -> Res<()> {
+        let rest = lines[i].trim_start().split_once(':').map_or("", |(_, r)| r).trim();
+        match rest.is_empty() || rest.starts_with('#') {
+            true => Ok(()),
+            false => Err(format!("{what} is written inline; remove {key} from it by hand")),
+        }
+    };
+    let head = lines.iter().position(|l| indent(l) == 0 && !blank(l) && line_key(l) == Some(section)).ok_or(format!("no {section}: section in packages.yaml"))?;
+    block_head(head, &format!("{section}:"))?;
+    let (from, to) = match is_env {
+        true => {
+            let end = block_end(head, 0);
+            // at the section's own indent, not a `packages:` inside a hooks: script
+            let settings = (head + 1..end).find(|&i| !blank(lines[i])).map(|i| indent(lines[i]));
+            let pk = (head + 1..end)
+                .find(|&i| !blank(lines[i]) && Some(indent(lines[i])) == settings && line_key(lines[i]) == Some("packages"))
+                .ok_or(format!("{section}: has no packages: list"))?;
+            block_head(pk, &format!("{section}.packages"))?;
+            (pk, block_end(pk, indent(lines[pk])))
+        }
+        false => (head, block_end(head, 0)),
+    };
+    let child = (from + 1..to).find(|&i| !blank(lines[i])).map(|i| indent(lines[i]));
+    let at = (from + 1..to)
+        .find(|&i| !blank(lines[i]) && Some(indent(lines[i])) == child && line_key(lines[i]) == Some(key))
+        .ok_or(format!("{key} is not written under {section}:{} in packages.yaml", if is_env { " packages:" } else { "" }))?;
+    let child = child.unwrap_or(0);
+    let mut end = (at + 1..to).find(|&i| !blank(lines[i]) && indent(lines[i]) <= child).unwrap_or(to);
+    // blank lines and comments before the next entry or section stay with it
+    while end > at + 1 && blank(lines[end - 1]) {
+        end -= 1;
+    }
+    let mut out = bom.to_string() + &lines[..at].concat();
+    out.push_str(&lines[end..].concat());
+    Ok(out)
+}
+
 /// The entry name for an AppImageHub app: its name there (`Obsidian` -> `obsidian`), else
 /// the repo's name.
 pub fn appimage_key(repo: &str) -> String {
@@ -482,40 +546,191 @@ pub fn py_norm(n: &str) -> String {
     out
 }
 
-/// Append `name` to the first `libs:` list under `pypi:`, as text, keeping comments: before
-/// the `]` of a `[...]` list (which may span lines), or as a `- name` line in a block list.
+/// The parser's byte marks let us edit one list without reserializing comments or other entries.
+struct LibsSpan {
+    flow: bool,
+    close: usize,
+    items: Option<(usize, usize)>,
+    /// every item's byte span
+    each: Vec<(usize, usize)>,
+}
+
+fn libs_span(text: &str) -> Res<LibsSpan> {
+    use std::{mem::MaybeUninit, slice};
+    use unsafe_libyaml_norway as unsafe_yaml;
+
+    let mut parser = MaybeUninit::uninit();
+    let mut doc = MaybeUninit::uninit();
+    let parser = parser.as_mut_ptr();
+    let doc = doc.as_mut_ptr();
+    // The parser borrows text only until deletion. The document outlives all its node
+    // references, and each stack and scalar comes from an initialized node of the right kind.
+    unsafe {
+        if unsafe_yaml::yaml_parser_initialize(parser).fail {
+            return Err("could not initialize the YAML parser".into());
+        }
+        unsafe_yaml::yaml_parser_set_input_string(parser, text.as_ptr(), text.len() as u64);
+        let loaded = unsafe_yaml::yaml_parser_load(parser, doc);
+        unsafe_yaml::yaml_parser_delete(parser);
+        if loaded.fail {
+            return Err("could not parse packages.yaml".into());
+        }
+        let span = (|| {
+            let pairs = |node: &unsafe_yaml::yaml_node_t| {
+                if node.type_ != unsafe_yaml::YAML_MAPPING_NODE {
+                    return &[][..];
+                }
+                let p = node.data.mapping.pairs;
+                slice::from_raw_parts(p.start, p.top.offset_from(p.start) as usize)
+            };
+            let node = |id| unsafe_yaml::yaml_document_get_node(doc, id).as_ref();
+            let field = |map: &unsafe_yaml::yaml_node_t, name: &[u8]| {
+                for pair in pairs(map) {
+                    let key = node(pair.key)?;
+                    if key.type_ == unsafe_yaml::YAML_SCALAR_NODE {
+                        let s = key.data.scalar;
+                        if slice::from_raw_parts(s.value, s.length as usize) == name {
+                            return Some((key, node(pair.value)?));
+                        }
+                    }
+                }
+                None
+            };
+            let root = unsafe_yaml::yaml_document_get_root_node(doc).as_ref()?;
+            let (pypi_key, pypi) = field(root, b"pypi")?;
+            if pypi.start_mark.index < pypi_key.end_mark.index {
+                return None; // alias to a different part of the document
+            }
+            for pair in pairs(pypi) {
+                let entry_key = node(pair.key)?;
+                let entry = node(pair.value)?;
+                let Some((libs_key, libs)) = field(entry, b"libs") else { continue };
+                if libs.type_ != unsafe_yaml::YAML_SEQUENCE_NODE {
+                    continue;
+                }
+                let start = libs.start_mark.index;
+                if entry.start_mark.index < entry_key.end_mark.index || start < libs_key.end_mark.index {
+                    return None;
+                }
+                let seq = libs.data.sequence;
+                let ids = slice::from_raw_parts(seq.items.start, seq.items.top.offset_from(seq.items.start) as usize);
+                let mut each = Vec::new();
+                for id in ids {
+                    let n = node(*id)?;
+                    each.push((n.start_mark.index as usize, n.end_mark.index as usize));
+                }
+                let items = if let Some((first, last)) = ids.first().zip(ids.last()) {
+                    let first = node(*first)?.start_mark.index;
+                    let last = node(*last)?.end_mark.index;
+                    if first < start || last < first || last > libs.end_mark.index {
+                        return None;
+                    }
+                    Some((first as usize, last as usize))
+                } else {
+                    None
+                };
+                return Some(LibsSpan { flow: seq.style == unsafe_yaml::YAML_FLOW_SEQUENCE_STYLE, close: libs.end_mark.index as usize, items, each });
+            }
+            None
+        })();
+        unsafe_yaml::yaml_document_delete(doc);
+        span.ok_or_else(|| "no editable libs: list under pypi: (add one first, e.g. python: { libs: [requests] })".into())
+    }
+}
+
 pub fn add_lib_to_yaml(text: &str, name: &str) -> Res<String> {
-    let none = || "no libs: list under pypi: (add one first, e.g. python: { libs: [requests] })".to_string();
-    let lines: Vec<&str> = text.lines().collect();
-    let head = lines.iter().position(|l| l.trim_end() == "pypi:" || l.starts_with("pypi: ") || l.starts_with("pypi:#")).ok_or_else(none)?;
-    let end = (head + 1..lines.len()).find(|&i| !lines[i].is_empty() && !lines[i].starts_with([' ', '#'])).unwrap_or(lines.len());
-    let at = (head + 1..end).find(|&i| lines[i].trim_start().starts_with("libs:")).ok_or_else(none)?;
-    // the code part of a line: up to a comment
-    let code = |l: &str| l.find(" #").or(l.trim_start().starts_with('#').then_some(0)).map_or(l.to_string(), |c| l[..c].to_string());
-    let mut out: Vec<String> = lines.iter().map(|l| l.to_string()).collect();
-    let after = code(lines[at]).split_once("libs:").map(|(_, r)| r.trim().to_string()).unwrap_or_default();
-    if after.starts_with('[') || (after.is_empty() && (at + 1..end).find(|&i| !code(lines[i]).trim().is_empty()).is_some_and(|i| code(lines[i]).trim().starts_with('['))) {
-        let close = (at..end).find(|&i| code(lines[i]).contains(']')).ok_or("libs: list has no closing ]")?;
-        let c = code(lines[close]).rfind(']').unwrap();
-        let before = code(lines[close])[..c].trim_end().to_string();
-        let sep = if before.trim_end().ends_with('[') { "" } else { ", " };
-        out[close] = format!("{before}{sep}{name}{}", &lines[close][c..]);
-        return Ok(out.join("\n") + "\n");
+    let yaml = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let bom = text.len() - yaml.len();
+    let span = libs_span(yaml)?;
+    let name = match serde_norway::from_str::<serde_norway::Value>(name) {
+        Ok(v) if v.as_str() == Some(name) => name.to_string(),
+        _ => serde_json::to_string(name).map_err(|e| e.to_string())?,
+    };
+    let (at, insertion) = if span.flow {
+        match span.items {
+            Some((_, last)) => (last + bom, format!(", {name}")),
+            None => (span.close + bom - 1, name),
+        }
+    } else {
+        let (first, last) = span.items.ok_or("libs: list is empty")?;
+        let before_first = yaml.get(..first).ok_or("invalid YAML list position")?;
+        let indent = before_first.rsplit('\n').next().unwrap_or("").chars().take_while(|&c| c == ' ').count();
+        let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
+        if yaml.get(..last).ok_or("invalid YAML list position")?.ends_with('\n') {
+            (last + bom, format!("{:indent$}- {name}{newline}", ""))
+        } else {
+            let at = yaml[last..].find(['\r', '\n']).map_or(text.len(), |i| last + bom + i);
+            (at, format!("{newline}{:indent$}- {name}", ""))
+        }
+    };
+    let mut out = text.to_string();
+    if !text.is_char_boundary(at) {
+        return Err("invalid YAML list position".into());
     }
-    if !after.is_empty() {
-        return Err("libs: is not a list".into());
+    out.insert_str(at, &insertion);
+    Ok(out)
+}
+
+/// Remove one library (compared by PEP 503 name) from the first `libs:` under `pypi:`.
+pub fn remove_lib_from_yaml(text: &str, name: &str) -> Res<String> {
+    let yaml = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let bom = text.len() - yaml.len();
+    let span = libs_span(yaml)?;
+    let want = py_norm(name);
+    let value = |(s, e): (usize, usize)| -> Option<String> {
+        let raw = yaml.get(s..e)?;
+        serde_norway::from_str::<serde_norway::Value>(raw).ok()?.as_str().map(String::from)
+    };
+    let k = span.each.iter().position(|&s| value(s).is_some_and(|v| py_norm(&v) == want)).ok_or(format!("{name} is not in the libs list"))?;
+    if span.each.len() == 1 {
+        return Err(format!("{name} is the only library; remove the whole entry instead (grabbit remove pypi:KEY)"));
     }
-    // block list: after its last `- ` line, at the same indent
-    let items: Vec<usize> = (at + 1..end).filter(|&i| code(lines[i]).trim_start().starts_with("- ")).collect();
-    let last = *items.last().ok_or("libs: list is empty")?;
-    let indent = &lines[last][..lines[last].len() - lines[last].trim_start().len()];
-    out.insert(last + 1, format!("{indent}- {name}"));
-    Ok(out.join("\n") + "\n")
+    let (start, end) = match span.flow {
+        // the item and the comma after it, or for the last item the comma before it
+        true if k + 1 < span.each.len() => (span.each[k].0, span.each[k + 1].0),
+        true => (span.each[k - 1].1, span.each[k].1),
+        // the item's whole line
+        false => {
+            let (s, e) = span.each[k];
+            let line = yaml[..s].rfind('\n').map_or(0, |i| i + 1);
+            let next = yaml[e..].find('\n').map_or(yaml.len(), |i| e + i + 1);
+            (line, next)
+        }
+    };
+    if !text.is_char_boundary(start + bom) || !text.is_char_boundary(end + bom) {
+        return Err("invalid YAML list position".into());
+    }
+    Ok(format!("{}{}", &text[..start + bom], &text[end + bom..]))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn removes_entries() {
+        let y = "github:\n  a: o/a\n  # b's note\n  b:\n    src: o/b\n    bin: [b]\n\n  c: o/c\n\nkali:\n  packages:\n    nmap:\n    sqlmap: { testcmd: x }\n  keep: 2\n";
+        assert_eq!(remove_from_yaml(y, "github", "b", false).unwrap(), y.replace("  b:\n    src: o/b\n    bin: [b]\n", ""));
+        assert_eq!(remove_from_yaml(y, "github", "c", false).unwrap(), y.replace("  c: o/c\n", ""));
+        assert_eq!(remove_from_yaml(y, "kali", "sqlmap", true).unwrap(), y.replace("    sqlmap: { testcmd: x }\n", ""));
+        assert!(remove_from_yaml(y, "kali", "kali-menu", true).is_err());
+        assert!(remove_from_yaml(y, "github", "keep", false).is_err());
+        assert!(remove_from_yaml("npm: { a: b }\n", "npm", "a", false).is_err_and(|e| e.contains("inline")));
+        let apt = "\u{feff}deb:\n  hooks:\n    - |\n      packages:\n        jq:\n  packages:\n    jq=1:1.6-1:\n    libc6:i386:\n";
+        assert_eq!(remove_from_yaml(apt, "deb", "jq=1:1.6-1", true).unwrap(), apt.replace("    jq=1:1.6-1:\n", ""));
+        assert_eq!(remove_from_yaml(apt, "deb", "libc6:i386", true).unwrap(), apt.replace("    libc6:i386:\n", ""));
+        let utf8 = "# café ☕\npypi:\n  python: { libs: [é-x, rich, httpx] }\n";
+        assert_eq!(remove_lib_from_yaml(utf8, "rich").unwrap(), utf8.replace("rich, ", ""));
+        let quoted = "npm:\n  \"gemini-cli\": \"@google/gemini-cli\"\n  x: y\n";
+        assert_eq!(remove_from_yaml(quoted, "npm", "gemini-cli", false).unwrap(), "npm:\n  x: y\n");
+        let flow = "pypi:\n  python:\n    libs: [requests, Rich, httpx]\n";
+        assert_eq!(remove_lib_from_yaml(flow, "rich").unwrap(), "pypi:\n  python:\n    libs: [requests, httpx]\n");
+        assert_eq!(remove_lib_from_yaml(flow, "httpx").unwrap(), "pypi:\n  python:\n    libs: [requests, Rich]\n");
+        let block = "pypi:\n  python:\n    libs:\n      - a\n      - b # keep?\n      - c\nnpm:\n";
+        assert_eq!(remove_lib_from_yaml(block, "b").unwrap(), "pypi:\n  python:\n    libs:\n      - a\n      - c\nnpm:\n");
+        assert!(remove_lib_from_yaml("pypi:\n  python:\n    libs: [a]\n", "a").is_err());
+        assert!(remove_lib_from_yaml(flow, "nope").is_err());
+    }
 
     #[test]
     fn ranks_names_before_descriptions() {
@@ -553,6 +768,17 @@ mod tests {
         assert_eq!(one, "pypi:\n  python:\n    libs: [a, b]\n");
         let block = add_lib_to_yaml("pypi:\n  python:\n    libs:\n      - a\n      # c\n      - b\nnpm:\n", "c").unwrap();
         assert!(block.contains("      - b\n      - c\nnpm:"), "{block}");
+        let inline = "\u{feff}# café\r\n'pypi':\r\n  python: { libs: ['a # ]',], bin: ['b'] } # keep";
+        assert_eq!(add_lib_to_yaml(inline, "c").unwrap(), inline.replace("'a # ]',", "'a # ]', c,"));
+        let multiline = "pypi:\n  python:\n    libs: [\n      requests # keep\n    ]\n  other:\n    libs: [unchanged]\n";
+        assert_eq!(add_lib_to_yaml(multiline, "b").unwrap(), multiline.replace("requests #", "requests, b #"));
+        let block = "pypi:\n  python:\n    libs:\n    - a # keep\n    bin:\n    - python\n  other:\n    libs:\n    - c\n";
+        assert_eq!(add_lib_to_yaml(block, "b").unwrap(), block.replace("- a # keep\n", "- a # keep\n    - b\n"));
+        let empty = "pypi: { python: { libs: [] } }";
+        assert_eq!(add_lib_to_yaml(empty, "123").unwrap(), empty.replace("[]", "[\"123\"]"));
+        let anchored = "pypi:\n  python:\n    libs: &libs\n      - a\n";
+        assert_eq!(add_lib_to_yaml(anchored, "b").unwrap(), format!("{anchored}      - b\n"));
+        assert!(add_lib_to_yaml("other: &libs [a]\npypi: { python: { libs: *libs } }", "b").is_err());
         assert!(add_lib_to_yaml("pypi:\n  vibe: x\nfeed:\n  libs: [a]\n", "b").is_err());
         assert_eq!(py_norm("Py_YAML..x"), "py-yaml-x");
     }

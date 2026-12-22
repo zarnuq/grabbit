@@ -1,0 +1,63 @@
+---
+source: tests/cli.rs
+expression: "text.join(\"\\n\\n\")"
+---
+$ grabbit why tool
+exit: 0
+--- stdout
+tool: package two (locked 3)
+  profile: [ROOT]/data/grabbit/bin/tool -> [ROOT]/data/grabbit/two/3/tool
+Other providers:
+  package one -> [ROOT]/data/grabbit/one/1/tool
+  Profile priority: plain packages first (the later one in sync order wins), then environments (the first by name wins).
+  first executable on PATH: [ROOT]/data/grabbit/bin/tool
+--- store
+bin/handmade
+bin/tool -> [ROOT]/data/grabbit/two/3/tool
+one/1/.grabbit-ok
+one/1/tool
+two/3/.grabbit-ok
+two/3/tool
+
+
+$ grabbit why handmade
+exit: 0
+--- stdout
+handmade: unmanaged profile entry
+  profile: [ROOT]/data/grabbit/bin/handmade
+--- store
+bin/handmade
+bin/tool -> [ROOT]/data/grabbit/two/3/tool
+one/1/.grabbit-ok
+one/1/tool
+two/3/.grabbit-ok
+two/3/tool
+
+
+$ grabbit why curl
+exit: 0
+--- stdout
+curl: no grabbit profile entry
+  first executable on PATH: [ROOT]/commands/curl
+--- store
+bin/handmade
+bin/tool -> [ROOT]/data/grabbit/two/3/tool
+one/1/.grabbit-ok
+one/1/tool
+two/3/.grabbit-ok
+two/3/tool
+
+
+$ grabbit why no-such-command-anywhere
+exit: 1
+--- stdout
+no-such-command-anywhere: no grabbit profile entry
+--- stderr
+error: no-such-command-anywhere: no provider found
+--- store
+bin/handmade
+bin/tool -> [ROOT]/data/grabbit/two/3/tool
+one/1/.grabbit-ok
+one/1/tool
+two/3/.grabbit-ok
+two/3/tool

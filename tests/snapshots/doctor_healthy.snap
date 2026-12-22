@@ -1,0 +1,13 @@
+---
+source: tests/cli.rs
+expression: "text.join(\"\\n\\n\")"
+---
+$ grabbit doctor
+exit: 0
+--- stdout
+tools    [N] / [N] available
+ok       no local problems found
+--- store
+bin/demo -> [ROOT]/data/grabbit/demo/1/demo
+demo/1/.grabbit-ok
+demo/1/demo
