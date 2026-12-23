@@ -1,0 +1,39 @@
+# Language toolchains' own registries, each package in its own prefix or venv.
+# Commands land in one profile dir (~/.local/share/grabbit/bin); nothing touches ~/.npm-global,
+# ~/.cargo/bin or ~/go/bin.
+
+npm:
+  prettier:
+  typescript:                              # tsc and tsserver
+  gemini: "@google/gemini-cli"            # scoped names go in quotes
+pypi:
+  ruff:
+  httpie:
+  pre-commit: { hold: "4" }                # newest 4.x only
+  # one shared venv for scripts that import libraries; `python` on PATH is this venv's
+  python: { libs: [requests, rich, pyyaml] }
+cargo:
+  tokei:
+  hyperfine:
+go:
+  gopls: golang.org/x/tools/gopls
+  gofumpt: mvdan.cc/gofumpt
+gem:
+  rubocop:
+
+# Anything with a "latest version" URL: the body is the version, `url` is a template.
+feed:
+  kubectl:
+    src: https://dl.k8s.io/release/stable.txt
+    url: https://dl.k8s.io/release/{version}/bin/linux/amd64/kubectl
+  helm:
+    src: https://api.github.com/repos/helm/helm/releases/latest
+    version: /tag_name
+    url: https://get.helm.sh/helm-{version}-linux-amd64.tar.gz
+
+# Built from source on your machine. `build` runs in the unpacked tarball and installs into
+# $OUT. Without `ref` it builds the latest release's source; with `ref` it builds a branch,
+# tag or commit: the lock pins the commit, and `grabbit update` moves to the branch's newest.
+github:
+  grabbit: { src: zarnuq/grabbit, ref: main, build: "cargo build --release && cp target/release/grabbit $OUT/" }
+  tokei-release: { src: XAMPPRocky/tokei, build: "cargo build --release && cp target/release/tokei $OUT/", bin: { tokei-release: tokei } }

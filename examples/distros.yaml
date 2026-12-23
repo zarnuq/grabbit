@@ -1,0 +1,25 @@
+# Several distros side by side, each its own environment with its own generations.
+# `defaults` applies to every environment unless it says otherwise.
+
+defaults:
+  minimal: true             # strip docs, man pages and translations
+  keep: 3
+
+alpine:
+  packages:
+    jq=1.8.2-r0:            # pin a version (apk and apt)
+    yq:
+
+debian:
+  packages:
+    ripgrep: { bin: { ripgrep: rg } }
+
+fedora:
+  packages:
+    btop:
+
+# any other name picks a module (or sets backend/image/sources itself)
+tools:
+  module: void
+  packages:
+    xtools:

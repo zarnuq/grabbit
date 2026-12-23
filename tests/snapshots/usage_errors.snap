@@ -10,18 +10,22 @@ Declarative user-level package manager for tools that live outside your distro
 Usage: grabbit [OPTIONS] <COMMAND>
 
 Commands:
-  sync    Install what packages.yaml lists at the locked versions and remove the rest
-  update  Move packages to the newest upstream version, then sync
-  check   List packages with a newer upstream version
-  doctor  Check local dependencies, the store, and environment setup
-  why     Show the active provider of a command and other available providers
-  env     Manage a distro environment (Kali, Arch, ...) and its generations
-  search  Search npm, PyPI, crates.io, the AUR and every environment's repos
-  add     Add a package to packages.yaml, then sync
-  remove  Remove a package from packages.yaml, then sync
-  list    List packages.yaml's packages and their installed versions
-  info    Show a package's source, hold, locked version, hash, store dir, commands and dest
-  help    Print this message or the help of the given subcommand(s)
+  sync      Install what packages.yaml lists at the locked versions and remove the rest
+  update    Move packages to the newest upstream version, then sync
+  check     List packages with a newer upstream version
+  doctor    Check local dependencies, the store, and environment setup
+  why       Show the active provider of a command and other available providers
+  env       Manage a distro environment (Kali, Arch, ...) and its generations
+  search    Search npm, PyPI, crates.io, the AUR and every environment's repos
+  add       Add a package to packages.yaml, then sync
+  remove    Remove a package from packages.yaml, then sync
+  list      List packages.yaml's packages and their installed versions
+  info      Show a package's source, hold, locked version, hash, store dir, commands and dest
+  versions  List a package's upstream versions, newest first
+  x         Run a package's command without adding it to packages.yaml
+  history   List saved generations of the plain packages' lock
+  rollback  Put the plain packages back at a saved generation's versions, then sync
+  help      Print this message or the help of the given subcommand(s)
 
 Options:
   -h, --help     Print help

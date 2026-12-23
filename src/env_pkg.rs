@@ -25,7 +25,7 @@ use crate::ui;
 
 /// Builtin source kinds; an environment can't take one of these names.
 pub const RESERVED: &[&str] = &[
-    "github", "gitlab", "codeberg", "forgejo", "appimage", "flathub", "npm", "pypi", "cargo", "go", "gem", "feed", "https", "http", "bin", "defaults",
+    "github", "gitlab", "codeberg", "forgejo", "appimage", "flathub", "npm", "pypi", "cargo", "go", "gem", "feed", "https", "http", "bin", "share", "defaults", "options",
 ];
 
 const RUNNER: &str = include_str!("../runner/grabbit-run");
@@ -166,7 +166,8 @@ pub struct Env {
     /// auto (follow the host), wayland or x11: the Wayland plugins GUIs need, and how they run
     #[serde(default = "auto")]
     display: String,
-    /// auto (the host's GPUs), amd, intel, nvidia or none: the OpenCL driver for GPU compute
+    /// auto (the host's GPUs), amd, intel, nvidia or none: the GPU's OpenCL and Vulkan drivers
+    /// (nvidia: the host driver's libraries, mapped in by the runner)
     #[serde(default = "auto")]
     gpu: String,
 }
@@ -355,7 +356,7 @@ fi"#;
         }
         let mut command = Command::new(&self.runner);
         command.env("GRABBIT_HOME", &self.home).arg("--").args(args);
-        for var in ["GRABBIT_ROOT", "GRABBIT_GEN", "GRABBIT_CONFIG", "GRABBIT_PKG_LISTS", "GRABBIT_LISTS_AT", "GRABBIT_PKG_CACHE", "GRABBIT_CACHE_AT"] {
+        for var in ["GRABBIT_ROOT", "GRABBIT_GEN", "GRABBIT_CONFIG", "GRABBIT_PKG_LISTS", "GRABBIT_LISTS_AT", "GRABBIT_PKG_CACHE", "GRABBIT_CACHE_AT", "GRABBIT_CONTAIN"] {
             command.env_remove(var);
         }
         Ok(command)
@@ -600,15 +601,35 @@ fi"#;
             g => vec![g.to_string()],
         };
         for g in gpus {
-            // nvidia: none; the runner maps in the host driver's own libraries
+            // nvidia: no driver package; the runner maps in the host driver's own libraries.
+            // `@virtual pkg` (pacman): when the install pulls in a provider of `virtual`
+            // (steam needs lib32-vulkan-driver), this one instead of pacman's first pick
+            // (nvidia-utils, whose version never matches the host's kernel module). NVK is
+            // the nvidia pick: tiny, and it shows no device beside the proprietary driver.
             v.extend(match (e.backend.as_str(), g.as_str()) {
-                ("apt", "amd") => &[("ocl-icd-libopencl1", "mesa-opencl-icd")][..],
-                ("apt", "intel") => &[("ocl-icd-libopencl1", "intel-opencl-icd")],
-                ("pacman", "amd") => &[("ocl-icd", "opencl-mesa")],
-                ("pacman", "intel") => &[("ocl-icd", "intel-compute-runtime")],
-                ("xbps", "amd") => &[("ocl-icd", "mesa-opencl")],
-                ("dnf", "amd") => &[("ocl-icd", "mesa-libOpenCL")],
-                ("dnf", "intel") => &[("ocl-icd", "intel-compute-runtime")],
+                ("apt", "amd") => &[("ocl-icd-libopencl1", "mesa-opencl-icd"), ("libvulkan1", "mesa-vulkan-drivers")][..],
+                ("apt", "intel") => &[("ocl-icd-libopencl1", "intel-opencl-icd"), ("libvulkan1", "mesa-vulkan-drivers")],
+                ("pacman", "amd") => &[
+                    ("ocl-icd", "opencl-mesa"),
+                    ("vulkan-icd-loader", "vulkan-radeon"),
+                    ("lib32-vulkan-icd-loader", "lib32-vulkan-radeon"),
+                    ("@vulkan-driver", "vulkan-radeon"),
+                    ("@lib32-vulkan-driver", "lib32-vulkan-radeon"),
+                ],
+                ("pacman", "intel") => &[
+                    ("ocl-icd", "intel-compute-runtime"),
+                    ("vulkan-icd-loader", "vulkan-intel"),
+                    ("lib32-vulkan-icd-loader", "lib32-vulkan-intel"),
+                    ("@vulkan-driver", "vulkan-intel"),
+                    ("@lib32-vulkan-driver", "lib32-vulkan-intel"),
+                ],
+                ("pacman", "nvidia") => &[("@vulkan-driver", "vulkan-nouveau"), ("@lib32-vulkan-driver", "lib32-vulkan-nouveau")],
+                ("xbps", "amd") => &[("ocl-icd", "mesa-opencl"), ("vulkan-loader", "mesa-vulkan-radeon")],
+                ("xbps", "intel") => &[("vulkan-loader", "mesa-vulkan-intel")],
+                ("apk", "amd") => &[("vulkan-loader", "mesa-vulkan-ati")],
+                ("apk", "intel") => &[("vulkan-loader", "mesa-vulkan-intel")],
+                ("dnf", "amd") => &[("ocl-icd", "mesa-libOpenCL"), ("vulkan-loader", "mesa-vulkan-drivers")],
+                ("dnf", "intel") => &[("ocl-icd", "intel-compute-runtime"), ("vulkan-loader", "mesa-vulkan-drivers")],
                 _ => &[],
             });
         }
@@ -667,7 +688,9 @@ fi"#;
         c.env("GRABBIT_CONFIG", "/dev/null").env("GRABBIT_GEN", generation).env("GRABBIT_HOME", &self.home);
         match root {
             true => c.env("GRABBIT_ROOT", "1"),
-            false => c.env("GRABBIT_ROOT", "0").env("GRABBIT_RAW", "0"),
+            // GRABBIT_CONTAIN: a daemon a testcmd starts must not outlive it, in a generation
+            // that may be dropped next
+            false => c.env("GRABBIT_ROOT", "0").env("GRABBIT_RAW", "0").env("GRABBIT_CONTAIN", "1"),
         };
         c
     }
@@ -1124,13 +1147,18 @@ fi"#;
         let mut c = self.runner(true, generation);
         self.share_dirs(&mut c);
         c.env("SOURCES", self.env.sources.join("\n"));
-        status(c.args(match self.env.backend.as_str() {
+        let pacman = format!("{MULTILIB}\n{INDEX_PACMAN}");
+        c.args(match self.env.backend.as_str() {
             "apt" => ["bash", "-c", INDEX_APT],
             "apk" => ["sh", "-c", INDEX_APK],
             "xbps" => ["sh", "-c", INDEX_XBPS],
             "dnf" => ["bash", "-c", INDEX_DNF],
-            _ => ["bash", "-c", INDEX_PACMAN],
-        }))
+            _ => ["bash", "-c", &pacman],
+        });
+        // quiet like a build: the progress line and one size total; the rest goes to the log
+        let logs = self.home.join("logs");
+        fs::create_dir_all(&logs).map_err(es)?;
+        tee(c, &logs.join("bootstrap.log"))
     }
 
     fn gen0_record(&self, name: &str, legacy: &str) -> std::io::Result<String> {
@@ -1197,6 +1225,9 @@ fi"#;
         self.mount_points(&new)?;
 
         log!("{}: generation {n}: installing {} packages on {}", self.name, self.pkgs.len(), self.env.image);
+        // what packages.yaml added and dropped since the current generation, before the build's
+        // own output (the list after the build leaves these out)
+        let announced = self.print_plan(cur, &conf);
         let mut apply = self.runner(true, &new);
         self.share_dirs(&mut apply);
         apply
@@ -1213,7 +1244,7 @@ fi"#;
                 // Void's base image may have no bash either
                 "xbps" => vec!["sh".into(), "-c".into(), XBPS_BOOT.into(), "_".into(), format!("{XBPS_APPLY}\n{FIXUPS}")],
                 "dnf" => vec!["bash".into(), "-c".into(), format!("{DNF_APPLY}\n{FIXUPS}")],
-                _ => vec!["bash".into(), "-c".into(), format!("{AUR}\n{PACMAN_APPLY}\n{FIXUPS}")],
+                _ => vec!["bash".into(), "-c".into(), format!("{MULTILIB}\n{AUR}\n{PACMAN_APPLY}\n{FIXUPS}")],
             });
         tee(apply, &logf)?;
 
@@ -1278,7 +1309,8 @@ fi"#;
         guard.ok = true;
         drop(guard);
         if let (true, Ok(a), Ok(b)) = (cur != 0, fs::read_to_string(self.gen_dir(cur).join("gen.lock")), fs::read_to_string(self.gen_dir(n).join("gen.lock"))) {
-            self.print_changes(&lock_changes(&a, &b));
+            let changes: Vec<_> = lock_changes(&a, &b).into_iter().filter(|(name, _, _)| !announced.contains(name)).collect();
+            self.print_changes(&changes);
         }
         self.refresh_live_conf(&conf);
         if self.env.auto_gc && let Err(e) = self.gc_locked(self.env.keep) {
@@ -1345,6 +1377,33 @@ fi"#;
         let cells: Vec<(String, String)> = self.pkgs.iter().map(|p| self.pkg_name(p.kind().1)).map(|n| (n.to_string(), v.get(n).unwrap_or(&"?").to_string())).collect();
         ui::grid(&cells).iter().for_each(|l| eprintln!("{l}"));
         r
+    }
+
+    /// `+ NAME` / `- NAME` for listed packages added to or dropped from the current
+    /// generation's config; returns their installed names.
+    fn print_plan(&self, cur: u64, conf: &str) -> BTreeSet<String> {
+        let listed = |c: &str| -> BTreeSet<String> {
+            parse_config(&conf_body(c)).ok().and_then(|m| m.get("packages").cloned()).unwrap_or_default().iter().map(|p| self.pkg_name(p).to_string()).collect()
+        };
+        // generation 0 current: a bootstrapped (empty) section, so every listed package is new;
+        // a first build right after init lists nothing (it is all new)
+        let old = match cur {
+            0 if self.current() == Some(0) => BTreeSet::new(),
+            0 => return BTreeSet::new(),
+            _ => match fs::read_to_string(self.gen_dir(cur).join("gen.conf")) {
+                Ok(c) => listed(&c),
+                Err(_) => return BTreeSet::new(),
+            },
+        };
+        let new = listed(conf);
+        let width = old.iter().chain(&new).map(|n| n.chars().count()).max().unwrap_or(0);
+        for name in old.difference(&new) {
+            eprintln!("{}", ui::pkg_line(name, width, ui::Change::Gone));
+        }
+        for name in new.difference(&old) {
+            eprintln!("  {} {name}", ui::green("+"));
+        }
+        old.symmetric_difference(&new).cloned().collect()
     }
 
     fn print_changes(&self, changes: &[(String, String, String)]) {
@@ -1958,6 +2017,36 @@ fi"#;
         Ok(())
     }
 
+    /// `sync` for a section with no packages: what `bootstrap` makes (generation 0 and package
+    /// indexes, so search works), and generation 0 current, so nothing is exported. Generations
+    /// an earlier package list built stay until gc, for rollback.
+    pub fn sync_empty(&self) -> Res<()> {
+        let _l = self.lock()?;
+        self.validate_env()?;
+        if !self.gen_dir(0).exists() {
+            self.make_gen0(true, || Ok(()))?;
+        }
+        if self.current() != Some(0) || !self.bins_prepared(0) || !self.has_generation_bin() {
+            self.flip(0)?;
+        }
+        self.refresh_live_conf(&self.render());
+        let note = format!("({} {}, no packages, generation 0)", self.env.backend, self.env.image);
+        eprintln!("{} {}", ui::section(&self.name, note), ui::green("✓ ready to search"));
+        Ok(())
+    }
+
+    /// `sync --dry-run` for a section with no packages: what `sync_empty` would do, and the
+    /// commands dir the profile would link (none until generation 0 exists).
+    pub fn preview_empty(&self) -> (Option<String>, Option<PathBuf>) {
+        if !self.gen_dir(0).exists() {
+            return (Some(format!("bootstrap from {} (no packages: image and package indexes only)", self.env.image)), None);
+        }
+        match self.current() {
+            Some(0) => (None, Some(self.bin_dir())),
+            _ => (Some("switch to generation 0 (no packages listed; other generations stay for rollback)".into()), Some(self.gen_dir(0).join(GENERATION_BIN))),
+        }
+    }
+
     fn sync_action(&self, conf: &str) -> SyncAction {
         if !self.gen_dir(0).exists() {
             return SyncAction::Init;
@@ -2012,6 +2101,9 @@ fi"#;
 
     fn rebuild_reason(&self, conf: &str) -> String {
         let Some(current) = self.current() else { return "no active generation".into() };
+        if current == 0 {
+            return "first build on the bootstrapped image".into();
+        }
         let Ok(old) = fs::read_to_string(self.gen_dir(current).join("gen.conf")) else {
             return format!("generation {current} has no readable build configuration");
         };
@@ -2570,10 +2662,20 @@ fn tee(mut cmd: Command, log: &Path) -> Res<()> {
     drop(cmd); // closes our copies of the write end, so the read below sees EOF
     let mut lf = File::create(log).map_err(es)?;
     let mut tail: std::collections::VecDeque<String> = Default::default();
+    let mut progress = Progress::new();
+    let (mut downloaded, mut unpacked, mut sized) = (0f64, 0f64, false);
     for line in std::io::BufReader::new(r).split(b'\n') {
         let line = String::from_utf8_lossy(&line.map_err(es)?).into_owned();
         writeln!(lf, "{line}").map_err(es)?;
-        if summary_line(&line) {
+        progress.see(&line);
+        // every package manager run prints its own sizes (the install, then each AUR build,
+        // extra, fixup): add them up into one line at the end
+        if let Some((down, unpack)) = run_totals(&line) {
+            downloaded += down.unwrap_or(0.0);
+            unpacked += unpack.unwrap_or(0.0);
+            sized = true;
+        } else if summary_line(&line) {
+            progress.clear();
             let l = line.trim();
             eprintln!("  {}", match l {
                 _ if l.starts_with("E: ") || l.starts_with("error: ") => ui::red(l),
@@ -2586,6 +2688,10 @@ fn tee(mut cmd: Command, log: &Path) -> Res<()> {
         }
         tail.push_back(line);
     }
+    progress.clear();
+    if sized {
+        eprintln!("  {}", ui::dim(format!("downloaded {}, unpacked {}", human(downloaded), human(unpacked))));
+    }
     let st = child.wait().map_err(es)?;
     if st.success() {
         return Ok(());
@@ -2594,6 +2700,149 @@ fn tee(mut cmd: Command, log: &Path) -> Res<()> {
         eprintln!("  {} {l}", ui::red("|"));
     }
     Err(format!("build failed ({st}); log: {}", log.display()))
+}
+
+/// One terminal line, rewritten in place, counting packages as the package manager installs
+/// them: `installing 120/412 firefox`. Silent when stderr isn't a terminal (the log has it all).
+struct Progress {
+    on: bool,
+    shown: bool,
+    done: usize,
+    total: Option<usize>,
+}
+
+impl Progress {
+    fn new() -> Self {
+        use std::io::IsTerminal;
+        Progress { on: std::io::stderr().is_terminal(), shown: false, done: 0, total: None }
+    }
+
+    fn see(&mut self, line: &str) {
+        if !self.on {
+            return;
+        }
+        let l = line.trim();
+        let num = |s: &str| s.trim().parse::<usize>().ok();
+        // totals: pacman "Packages (412) a b" or its table's "Package (412)", apt "3 upgraded, 40 newly installed", xbps
+        // "40 packages will be installed"
+        // (VerbosePkgLists, Arch's default, prints a table headed "Package (412)  Old Version ...")
+        if let Some(n) = l.strip_prefix("Packages (").or_else(|| l.strip_prefix("Package (")).and_then(|r| r.split_once(')')).and_then(|(n, _)| num(n)) {
+            (self.total, self.done) = (Some(n), 0);
+            return;
+        }
+        if let Some((up, rest)) = l.split_once(" upgraded, ")
+            && let (Some(up), Some(new)) = (num(up), rest.split_once(" newly installed").and_then(|(n, _)| num(n)))
+        {
+            (self.total, self.done) = (Some(up + new), 0);
+            return;
+        }
+        // apk "(12/40) Installing name (1.0)", dnf "[ 12/40] Installing name": their own counts
+        let counted = l.strip_prefix('(').and_then(|r| r.split_once(") ")).or_else(|| l.strip_prefix('[').and_then(|r| r.split_once("] ")));
+        if let Some((frac, what)) = counted
+            && let Some((d, t)) = frac.split_once('/')
+            && let (Some(d), Some(t)) = (num(d), num(t))
+            && let Some(name) = what.strip_prefix("Installing ").or_else(|| what.strip_prefix("Upgrading "))
+        {
+            (self.done, self.total) = (d, Some(t));
+            return self.show(name.split_whitespace().next().unwrap_or(""));
+        }
+        // pacman "installing name...", apt "Setting up name (1.0) ...", xbps "name-1.0_1: installed successfully"
+        let name = l.strip_prefix("installing ").or_else(|| l.strip_prefix("upgrading ")).or_else(|| l.strip_prefix("reinstalling ")).and_then(|r| r.strip_suffix("..."))
+            .or_else(|| l.strip_prefix("Setting up ").and_then(|r| r.split_whitespace().next()))
+            .or_else(|| l.strip_suffix(": installed successfully").or_else(|| l.strip_suffix(": updated successfully")));
+        if let Some(name) = name {
+            self.done += 1;
+            self.show(name);
+        }
+    }
+
+    fn show(&mut self, name: &str) {
+        let count = match self.total {
+            Some(t) => format!("{}/{t}", self.done.min(t)),
+            None => self.done.to_string(),
+        };
+        let name: String = name.chars().take(40).collect();
+        eprint!("\r\x1b[2K  {}", ui::dim(format!("installing {count} {name}")));
+        self.shown = true;
+    }
+
+    fn clear(&mut self) {
+        if std::mem::take(&mut self.shown) {
+            eprint!("\r\x1b[2K");
+        }
+    }
+}
+
+/// A size line from a package manager run: (downloaded, unpacked) bytes, either may be absent.
+/// Some(_) means the line is a size or count line and isn't shown on its own.
+fn run_totals(line: &str) -> Option<(Option<f64>, Option<f64>)> {
+    let l = line.trim();
+    // pacman
+    if let Some(r) = l.strip_prefix("Total Download Size:") {
+        return Some((size_bytes(r), None));
+    }
+    if let Some(r) = l.strip_prefix("Total Installed Size:") {
+        return Some((None, size_bytes(r)));
+    }
+    // apt: "Need to get 0 B/1815 MB of archives." (the part before / is what's not cached),
+    // "After this operation, 6016 MB of additional disk space will be used." (or freed)
+    if let Some(r) = l.strip_prefix("Need to get ").and_then(|r| r.strip_suffix(" of archives.")) {
+        return Some((size_bytes(r.split('/').next().unwrap_or(r)), None));
+    }
+    if let Some(r) = l.strip_prefix("After this operation, ") {
+        let used = r.split_once(" of additional disk space will be used").or_else(|| r.split_once(" extra will be used"));
+        return Some((None, used.and_then(|(n, _)| size_bytes(n))));
+    }
+    // apt's own download report and counts: already in the line above / the progress line
+    if l.starts_with("Fetched ") || (l.contains(" upgraded, ") && l.contains(" newly installed")) {
+        return Some((None, None));
+    }
+    // dnf5: "Total size of inbound packages is 30 MiB. Need to download 12 MiB."
+    if l.starts_with("Total size of inbound packages") {
+        return Some((l.split_once("Need to download ").and_then(|(_, r)| size_bytes(r.trim_end_matches('.'))), None));
+    }
+    // xbps: "Size to download:  12MB", "Size required on disk: 40MB"
+    if let Some(r) = l.strip_prefix("Size to download:") {
+        return Some((size_bytes(r), None));
+    }
+    if let Some(r) = l.strip_prefix("Size required on disk:") {
+        return Some((None, size_bytes(r)));
+    }
+    None
+}
+
+/// `56.41 MiB` (pacman, dnf), `1815 MB` / `1092 kB` (apt), `12MB` (xbps) in bytes.
+fn size_bytes(s: &str) -> Option<f64> {
+    let s = s.trim();
+    let split = s.find(|c: char| !(c.is_ascii_digit() || c == '.' || c == ','))?;
+    let (n, unit) = s.split_at(split);
+    let scale = match unit.trim() {
+        "B" => 1.0,
+        "KiB" => 1024.0,
+        "MiB" => 1024f64.powi(2),
+        "GiB" => 1024f64.powi(3),
+        "TiB" => 1024f64.powi(4),
+        "kB" | "KB" => 1e3,
+        "MB" => 1e6,
+        "GB" => 1e9,
+        "TB" => 1e12,
+        _ => return None,
+    };
+    Some(n.replace(',', "").parse::<f64>().ok()? * scale)
+}
+
+fn human(bytes: f64) -> String {
+    let units = ["B", "KiB", "MiB", "GiB", "TiB"];
+    let mut v = bytes;
+    let mut i = 0;
+    while v >= 1024.0 && i < units.len() - 1 {
+        v /= 1024.0;
+        i += 1;
+    }
+    match i {
+        0 => format!("{v:.0} B"),
+        _ => format!("{v:.1} {}", units[i]),
+    }
 }
 
 /// Lines worth showing from an apt or pacman run: totals, warnings and errors.
@@ -2740,6 +2989,7 @@ sed -E 's/^[[:space:]]*(DownloadUser|CheckSpace|DisableSandbox)/#&/' $c.image |
 if [ -n "$SOURCES" ]; then
   while IFS= read -r s; do [ -z "$s" ] || echo "Server = $s"; done <<< "$SOURCES" > /etc/pacman.d/mirrorlist
 fi
+multilib $c
 pacman-key --list-keys >/dev/null 2>&1 || { pacman-key --init; pacman-key --populate; }
 want=$(cat /root/.kbinbox/base.list /root/.kbinbox/packages | sort -u)
 pacman -Syy --noconfirm
@@ -2747,8 +2997,17 @@ pacman -S --needed --noconfirm archlinux-keyring || true   # newer packager keys
 # The real package names behind groups and provides, so the install reasons below are right.
 names=$(pacman -Spdd --noconfirm --print-format %n $want | sort -u)
 [ -n "$names" ]
+# Provider picks (EXTRAS "@virtual pkg", this machine's GPU): when the install would pull in
+# pacman's default provider of `virtual`, name this one in the same transaction instead.
+deps=$(pacman -Sp --noconfirm --print-format %n $names 2>/dev/null || true)
+[ -n "$deps" ] || echo "warning: couldn't list dependencies; pacman picks providers itself (steam may get nvidia-utils)" >&2
+pick=$(while read -r t x; do case $t in @?*)
+  d=$(pacman -Sddp --noconfirm --print-format %n "${t#@}" 2>/dev/null | head -n1 || true)
+  if [ -n "$d" ] && grep -qxF -- "$d" <<< "$deps"; then
+    if pacman -Si "$x" >/dev/null 2>&1; then echo "$x"; else echo "driver $x: not in these mirrors, skipped" >&2; fi
+  fi ;; esac; done <<< "$EXTRAS" | sort -u)
 # -uu: a pinned (archive) mirror may be older than the image; follow it down.
-pacman -Suu --needed --noconfirm $names util-linux
+pacman -Suu --needed --noconfirm $names $pick util-linux
 aur=$(cat /root/.kbinbox/aur 2>/dev/null || true)
 [ -z "$aur" ] || aur_all $aur
 ex=$(while read -r t x; do if [ -n "${x:-}" ] && pacman -Q "$t" >/dev/null 2>&1; then
@@ -2864,12 +3123,22 @@ fi
 apt-get -o Dir::Cache::pkgcache= -o Dir::Cache::srcpkgcache= update
 "##;
 
+/// `multilib CONF`: Arch's [multilib] repo (32-bit libraries for steam and wine) from the same
+/// mirrors as core and extra, on x86_64 only (no other arch has it). Written by rename.
+const MULTILIB: &str = r##"
+multilib() {
+  [ "$(uname -m)" = x86_64 ] && ! grep -q '^[[:space:]]*\[multilib\]' "$1" || return 0
+  { cat "$1"; printf '\n[multilib]\nInclude = /etc/pacman.d/mirrorlist\n'; } > "$1.new" && mv "$1.new" "$1"
+}
+"##;
+
 /// pacman's sandboxing options can't work as namespace root; a copy of the config drops them.
 const INDEX_PACMAN: &str = r##"
 set -euo pipefail
 if [ -n "$SOURCES" ]; then
   while IFS= read -r s; do [ -z "$s" ] || echo "Server = $s"; done <<< "$SOURCES" > /etc/pacman.d/mirrorlist
 fi
+multilib /etc/pacman.conf   # so `grabbit search arch:steam` finds it
 sed -E 's/^[[:space:]]*(DownloadUser|CheckSpace|DisableSandbox)/#&/' /etc/pacman.conf |
   awk '{ print } /^\[options\]/ && !done++ { print "DisableSandbox" }' > /tmp/pacman.conf
 pacman --config /tmp/pacman.conf -Syy --noconfirm
@@ -3083,8 +3352,8 @@ if [ -n "${LOCALES:-}" ] && command -v localedef >/dev/null && [ -d /usr/share/i
     localedef --no-archive -i "$lang$mod" -f "$cs" -- "$name$mod" || echo "locale $name$mod: localedef failed; commands fall back to C.UTF-8" >&2
   done <<< "$LOCALES"
 fi
-# Mount points for the host NVIDIA compute libraries (hashcat GPU); the runner binds them
-# when the host has them. Empty placeholders are skipped by the OpenCL loader.
+# The runner mounts the host NVIDIA driver here (a tmpfs over this dir; the placeholders are
+# for older runners). Empty placeholders are skipped by the OpenCL loader.
 mkdir -p /usr/lib/kbinbox/nvidia
 for f in libnvidia-opencl.so.1 libcuda.so.1 libnvidia-ptxjitcompiler.so.1 libnvidia-nvvm.so.4; do
   touch /usr/lib/kbinbox/nvidia/$f
@@ -3304,5 +3573,49 @@ mod tests {
             proptest::prop_assert_eq!(conf_body(&host), conf_body(&plain));
             proptest::prop_assert_eq!(conf_body(&conf_body(&host)), conf_body(&host));
         }
+    }
+}
+
+#[cfg(test)]
+mod progress_tests {
+    use super::Progress;
+
+    fn run(lines: &[&str]) -> (usize, Option<usize>) {
+        let mut p = Progress { on: true, shown: false, done: 0, total: None };
+        lines.iter().for_each(|l| p.see(l));
+        p.clear();
+        (p.done, p.total)
+    }
+
+    #[test]
+    fn pacman_sizes() {
+        assert_eq!(super::size_bytes(" 56.41 MiB"), Some(56.41 * 1024.0 * 1024.0));
+        assert_eq!(super::size_bytes("0.12 KiB"), Some(0.12 * 1024.0));
+        assert_eq!(super::size_bytes("12 parsecs"), None);
+        assert_eq!(super::size_bytes("1815 MB"), Some(1815e6));
+        assert_eq!(super::size_bytes("12MB"), Some(12e6));
+        let t = super::run_totals;
+        assert_eq!(t("Need to get 0 B/1815 MB of archives."), Some((Some(0.0), None)));
+        assert_eq!(t("Need to get 1092 kB of archives."), Some((Some(1092e3), None)));
+        assert_eq!(t("After this operation, 6016 MB of additional disk space will be used."), Some((None, Some(6016e6))));
+        assert_eq!(t("After this operation, 2 MB disk space will be freed."), Some((None, None)));
+        assert_eq!(t("0 upgraded, 748 newly installed, 0 to remove and 0 not upgraded."), Some((None, None)));
+        assert_eq!(t("Total size of inbound packages is 30 MiB. Need to download 12 MiB."), Some((Some(12.0 * 1024.0 * 1024.0), None)));
+        assert_eq!(t("After this operation, 101 MiB extra will be used (install 101 MiB, remove 0 B)."), Some((None, Some(101.0 * 1024.0 * 1024.0))));
+        assert_eq!(t("Size to download:            12MB"), Some((Some(12e6), None)));
+        assert_eq!(t("E: Unable to locate package nope"), None);
+        assert_eq!(super::human(5462.49 * 1024.0 * 1024.0), "5.3 GiB");
+        assert_eq!(super::human(512.0), "512 B");
+    }
+
+    #[test]
+    fn counts_each_backend() {
+        assert_eq!(run(&["Packages (3) a-1 b-2 c-3", "", "installing a...", "upgrading b..."]), (2, Some(3)));
+        assert_eq!(run(&["Package (313)                        Old Version     New Version", "installing zig..."]), (1, Some(313)));
+        assert_eq!(run(&["2 upgraded, 5 newly installed, 0 to remove", "Setting up jq (1.7) ...", "Setting up libonig5 (6.9) ..."]), (2, Some(7)));
+        assert_eq!(run(&["(12/40) Installing bash (5.2-r0)"]), (12, Some(40)));
+        assert_eq!(run(&["[ 3/44] Installing btop-0:1.4-1.fc42.x86_64 100% |"]), (3, Some(44)));
+        assert_eq!(run(&["xtools-0.68_1: installed successfully"]), (1, None));
+        assert_eq!(run(&["Total Installed Size: 5907.58 MiB", "installing nothing"]), (0, None));
     }
 }

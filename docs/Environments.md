@@ -20,7 +20,14 @@ tools:
     jq=1.8.2-r0:                     # pin a version
 ```
 
-A section named `kali`, `debian`, `ubuntu`, `arch`, `alpine`, `void` or `fedora` gets its backend, image and sources from a [module](Modules.md). Any other section names its module (`module: alpine`) or sets them itself.
+A section named `kali`, `debian`, `ubuntu`, `arch`, `alpine`, `void` or `fedora` gets its backend, image and sources from a [module](Modules.md).
+
+A section with no packages is **bootstrapped** by `sync`: its image and package indexes, nothing installed, so `grabbit search void:NAME` works before you pick anything. `grabbit env void bootstrap` (any module name) does the same and adds the section to packages.yaml when it isn't there. Emptying a section's packages switches it back to generation 0 (nothing exported; the other generations stay for rollback), and deleting the section deletes the environment with its generations and menu entries.
+
+```yaml
+void:          # bootstrapped on the next sync
+  packages:
+``` Any other section names its module (`module: alpine`) or sets them itself.
 
 ## Settings
 
@@ -85,6 +92,10 @@ Use `grabbit env NAME run -- COMMAND [ARG]...` to select an environment explicit
 - A `.desktop` file whose program is an exported command is installed as `~/.local/share/applications/grabbit-<env>-*.desktop`, with `Exec` and `Icon` pointing into the environment. For Kali, `kali-menu` (included by the kali module) provides entries for tools that don't ship their own, such as Ghidra.
 - `grabbit env NAME search CMD` finds which package provides a command.
 
+## Background processes
+
+A command returns as soon as it exits. A daemon it started (`rbw-agent`, `adb`), or an app whose launcher forks, keeps running, as on the host. Killing the command while it runs (Ctrl+C, `timeout`, closing the terminal) also kills everything it started. Each call has its own PID namespace, so a later call reaches a daemon through its socket, not by PID; stop a leftover one from the host with `pkill`. It keeps using the generation it started from, which `gc` may later delete: restart it after an update.
+
 ## Locale, time zone and fonts
 
 - **Locale:** each build compiles your locales (`LANG` and any `LC_*`, as set when that build runs), and commands then run with your locale instead of `C.UTF-8`. A changed locale lands with the next build. If a generation lacks one of your locales, commands fall back to `C.UTF-8`. Alpine (musl) takes any locale name but sorts like C.
@@ -101,8 +112,26 @@ Each build adds packages that follow the host, only where something that needs t
 | Wayland (`display: auto` with `WAYLAND_DISPLAY` set, or `display: wayland`) and Qt is installed | the Qt Wayland plugin: `qt6-wayland`/`qtwayland5` (apt), `qt6-wayland`/`qt5-wayland` (pacman), `qt6-qtwayland`/`qt5-qtwayland` (apk) |
 | The host sets `QT_QPA_PLATFORMTHEME=qt6ct` and Qt 6 is installed | `qt6ct` |
 | An AMD or Intel GPU (`gpu: auto` finds them in `/sys/class/drm`) and the OpenCL loader is installed | `mesa-opencl-icd`/`intel-opencl-icd` (apt), `opencl-mesa`/`intel-compute-runtime` (pacman) |
+| An AMD or Intel GPU and the Vulkan loader is installed | `mesa-vulkan-drivers` (apt, dnf), `vulkan-radeon`/`vulkan-intel` and their `lib32-` twins (pacman), `mesa-vulkan-radeon`/`mesa-vulkan-intel` (xbps), `mesa-vulkan-ati`/`mesa-vulkan-intel` (apk) |
 
-An NVIDIA GPU needs no package: the runner mounts the host driver's OpenCL and CUDA libraries. Like locales, these extras follow the machine that runs the build and never trigger a rebuild on their own.
+Like locales, these extras follow the machine that runs the build and never trigger a rebuild on their own. OpenGL comes with Mesa, which GUI packages pull in anyway.
+
+### NVIDIA
+
+An NVIDIA GPU needs no driver package: the driver's libraries must match its kernel module, so commands use the host's own. When `/dev/nvidiactl` exists, the runner mounts every host NVIDIA library (OpenGL, EGL, Vulkan, GBM, OpenCL, CUDA, NVENC) at `/usr/lib/kbinbox/nvidia`, 32-bit ones at `/usr/lib/kbinbox/nvidia/32`, with the driver's Vulkan, EGL and Wayland config files, and points the loaders there (`LD_LIBRARY_PATH`, `VK_ADD_DRIVER_FILES`, `__EGL_VENDOR_LIBRARY_DIRS`, `__EGL_EXTERNAL_PLATFORM_CONFIG_DIRS`, `GBM_BACKENDS_PATH`). A driver update on the host applies to the next command, with no rebuild. 32-bit apps (Steam, Wine) need the host's 32-bit driver: on Gentoo, `abi_x86_32` on `x11-drivers/nvidia-drivers`.
+
+### Steam and other games (pacman)
+
+Pacman environments enable Arch's `[multilib]` repo on x86_64, so `steam` and `wine` and their `lib32-` libraries install:
+
+```yaml
+arch:
+  packages:
+    steam:
+    prismlauncher:
+```
+
+Steam depends on "a Vulkan driver", and pacman would pick `nvidia-utils` on its own, whose version never matches your kernel module. grabbit names this machine's driver instead: `vulkan-radeon` (AMD), `vulkan-intel` (Intel), or the tiny `vulkan-nouveau` on NVIDIA, which shows no device beside the proprietary driver the runner mounts. Steam runs each game in its own container (pressure-vessel) inside the environment; that needs unprivileged user namespaces, which the runner already uses.
 
 At run time, `display: x11` sends every GUI through XWayland (it unsets `WAYLAND_DISPLAY` and sets `QT_QPA_PLATFORM=xcb`, `GDK_BACKEND=x11`). Otherwise, on Wayland, Electron and Chromium apps get `ELECTRON_OZONE_PLATFORM_HINT=auto` so they run natively.
 
@@ -115,6 +144,8 @@ A PKGBUILD is code from strangers: read it on aur.archlinux.org before listing a
 ## Raw mode
 
 Commands in `raw:` run through the root-owned `/usr/local/libexec/grabbit-raw` helper as you with `CAP_NET_RAW`, `CAP_NET_ADMIN` and `CAP_NET_BIND_SERVICE`. These capabilities allow raw sockets, monitor mode and low ports. The helper selects an environment by name under `~/.local/share/grabbit` and drops its other privileges before running a command in the generation.
+
+Raw commands are the exception to background processes outliving their command: the helper waits until everything the command started has exited.
 
 For a sudo-based setup, install the executable without setuid and set `elevate: sudo` in the environment. The runner invokes sudo on the absolute helper path. `grabbit-run sudo COMMAND` also selects raw mode explicitly. Start the runner and its exported commands as your regular user.
 

@@ -21,7 +21,7 @@ const fn cmd(name: &'static str, usage: &'static str, about: &'static str) -> Cm
 pub const TOP: &[Cmd] = &[
     Cmd { opts: &[("--dry-run", "Preview sync using local state without downloads or writes"), HELP], ..cmd("sync", "[OPTIONS]", "Install what packages.yaml lists at the locked versions and remove the rest") },
     Cmd {
-        args: &[("[PACKAGE]...", "Packages or environments to update [default: all]; a package in an environment rebuilds that environment")],
+        args: &[("[PACKAGE]...", "Packages, environments or sources (feed, github, npm, ...) to update [default: all]; a package in an environment rebuilds that environment")],
         ..cmd("update", "[PACKAGE]...", "Move packages to the newest upstream version, then sync")
     },
     Cmd { opts: &[("--notify", "Also send a desktop notification"), HELP], ..cmd("check", "[OPTIONS]", "List packages with a newer upstream version") },
@@ -46,6 +46,18 @@ pub const TOP: &[Cmd] = &[
         args: &[("<NAME>", "A packages.yaml key, SOURCE:NAME, or an environment package (kali/nmap, or nmap)")],
         ..cmd("info", "<NAME>", "Show a package's source, hold, locked version, hash, store dir, commands and dest")
     },
+    Cmd {
+        args: &[("<SOURCE:NAME|KEY>", "A source and id (npm:prettier, github:sharkdp/fd) or a packages.yaml key")],
+        opts: &[("--all", "List every version [default: the newest 20]"), HELP],
+        ..cmd("versions", "[OPTIONS] <SOURCE:NAME|KEY>", "List a package's upstream versions, newest first")
+    },
+    Cmd {
+        args: &[("<SOURCE:NAME>", "A github, gitlab, codeberg, forgejo, appimage, npm, pypi, cargo, go or gem package"), ("[ARG]...", "Arguments for the command (a leading -- is dropped)")],
+        opts: &[("--cmd <NAME>", "The command to run when the package has several"), HELP],
+        ..cmd("x", "[OPTIONS] <SOURCE:NAME> [ARG]...", "Run a package's command without adding it to packages.yaml")
+    },
+    cmd("history", "", "List saved generations of the plain packages' lock"),
+    Cmd { args: &[("[N]", "Generation to go back to [default: the one before the newest]")], ..cmd("rollback", "[N]", "Put the plain packages back at a saved generation's versions, then sync") },
     cmd("help", "[COMMAND]...", "Print this message or the help of the given subcommand(s)"),
 ];
 

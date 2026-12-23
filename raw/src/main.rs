@@ -38,8 +38,9 @@ const ENV_ALLOW: [&str; 7] = [
     "QT_QPA_PLATFORM",
 ];
 
-/// Same as the runner's LINGER: keep the PID namespace alive while background children of
-/// the command still run (launchers that fork and exit). It ignores TERM/HUP itself (the
+/// Keep the PID namespace alive, and the caller waiting, while background children of the
+/// command still run (launchers that fork and exit). The unprivileged runner returns at once
+/// and leaves them running; here nothing with network capabilities outlives the call. It ignores TERM/HUP itself (the
 /// command gets them from init and exits; bash then reports its status).
 const LINGER: &str = r#"trap : TERM HUP; "$@"; rc=$?
   while :; do

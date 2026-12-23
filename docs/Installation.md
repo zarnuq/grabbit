@@ -8,7 +8,7 @@ $EDITOR ~/.config/grabbit/packages.yaml
 grabbit sync
 ```
 
-[`install.sh`](../install.sh) downloads `grabbit-<arch>-unknown-linux-musl.tar.gz` from the latest release, checks it against its `.sha256`, and installs `grabbit` into `~/.local/bin` (set `GRABBIT_BIN` for another directory). It writes the example `packages.yaml` only when you have none, and never runs `sync`. To update, run it again. The raw-mode helper (`grabbit-raw`) isn't included; it is installed setuid root, so build it from source (see [Environments](Environments.md)).
+[`install.sh`](../install.sh) downloads `grabbit-<arch>-unknown-linux-musl.tar.gz` from the latest release, checks it against its `.sha256`, and installs `grabbit` into `~/.local/bin` (set `GRABBIT_BIN` for another directory). When you have no `packages.yaml`, it writes a starter that lists only grabbit itself (`github: grabbit: zarnuq/grabbit`), so after your first `sync` grabbit is a package like any other and `grabbit update` updates it; the profile copy wins once the profile comes first on `PATH`. It never runs `sync`: it ends by telling you to tailor `packages.yaml`, then run `grabbit sync`. Without the starter entry, run `install.sh` again to update. The raw-mode helper (`grabbit-raw`) isn't included; it is installed setuid root, so build it from source (see [Environments](Environments.md)).
 
 ## Build from source
 

@@ -1,0 +1,37 @@
+---
+source: tests/cli.rs
+expression: "[unknown, void, format!(\"--- packages.yaml\\n{config}\")].join(\"\\n\\n\")"
+---
+$ grabbit env nope bootstrap
+exit: 1
+--- stderr
+error: unrecognized environment 'nope' [possible values: ] (or bootstrap a new one: grabbit env {kali,debian,ubuntu,arch,alpine,void,fedora} bootstrap)
+
+Usage: grabbit env <NAME> <COMMAND>
+
+For more information, try '--help'.
+--- store
+.lock
+bin/
+
+
+$ grabbit env void bootstrap
+exit: 1
+--- stderr
+==> added void: to [ROOT]/config/grabbit/packages.yaml
+error: no image ghcr.io/void-linux/void-glibc:latest on ghcr.io (curl exited with exit status: 99)
+--- store
+.grabbit-run
+.lock
+bin/
+void/.lock
+void/gens/
+
+
+--- packages.yaml
+# mine
+github:
+  demo: o/demo
+
+void:                     # the void module; add packages here, then grabbit sync
+  packages:

@@ -1,0 +1,23 @@
+# Supply-chain checks and pinning. Every download is checked against a hash: the lock's, the
+# forge's digest, the release's checksums.txt / SHA256SUMS, or a feed's `hash` pointer.
+# `verify` adds a signature check that fails the install when it can't pass.
+
+options:
+  completions: true         # link shell completions from release archives into the store
+  manpages: true            # and man pages (man-db finds them from PATH)
+
+github:
+  gh: { src: cli/cli, verify: attestation, bin: { gh: "gh_*/bin/gh" } }   # needs gh, logged in
+  fd: { src: sharkdp/fd, hold: true }      # stays at the locked version; update skips it
+  rg: { src: BurntSushi/ripgrep, hold: "15", bin: { rg: "ripgrep-*/rg" } }   # newest 15.x
+  # minisign: the public key is the base64 line of the project's .pub file
+  # tool: { src: owner/tool, verify: "minisign:RW..." }
+gitlab:
+  glab: gitlab-org/cli                     # its checksums.txt is used automatically
+
+feed:
+  agy:
+    src: https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/linux_amd64.json
+    version: /version
+    url: /url
+    hash: /sha512                          # the feed's own digest

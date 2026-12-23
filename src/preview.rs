@@ -14,6 +14,8 @@ pub(super) fn packages(
     envs: &[(&env_pkg::Ctx, Option<PathBuf>)],
 ) -> Res<Vec<String>> {
     let mut plan = Vec::new();
+    // old versions a saved generation names stay for `grabbit rollback`, as prune keeps them
+    let history = super::history::kept_dirs(paths);
     let mut commands = BTreeMap::new();
     let mut pending = BTreeSet::new();
     let mut ordered: Vec<_> = pkgs.iter().collect();
@@ -75,7 +77,7 @@ pub(super) fn packages(
             }
             commands.extend(found);
             if let Some(dir) = &dir {
-                for unused in read_dir(&paths.store.join(name)).into_iter().filter(|path| path != dir) {
+                for unused in read_dir(&paths.store.join(name)).into_iter().filter(|path| path != dir && !history.contains(path)) {
                     plan.push(format!("prune {}", unused.display()));
                 }
             }

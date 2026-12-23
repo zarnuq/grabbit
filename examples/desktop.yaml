@@ -1,0 +1,30 @@
+# Desktop apps three ways: Flathub (flatpak --user), AppImages (unpacked, with menu entries),
+# and an Arch environment for apps that are only packaged by a distro.
+
+flathub:
+  bottles: com.usebottles.bottles
+  signal: org.signal.Signal
+  flatseal: com.github.tchx84.Flatseal
+appimage:
+  appimagetool: AppImage/appimagetool
+
+github:
+  # not a command: linked where Steam looks for compatibility tools (folders are created)
+  proton-ge:
+    src: GloriousEggroll/proton-ge-custom
+    asset: x86_64.tar.gz
+    dest: ~/.local/share/Steam/compatibilitytools.d/GE-Proton
+
+arch:                       # the arch module: pacman, archlinux:base, a mirror
+  display: wayland          # default auto: follows $WAYLAND_DISPLAY
+  packages:
+    firefox:
+    obsidian:
+    nemo:
+    remmina:
+    code: { testcmd: code --version }      # a new generation goes live only if this passes
+    aur/termius:                           # built from the AUR inside the build
+    # games: [multilib] is on, and the GPU's Vulkan driver is picked for you (NVIDIA uses
+    # the host's own driver libraries; 32-bit games need the host's 32-bit driver too)
+    steam:
+    prismlauncher:

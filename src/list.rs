@@ -1,49 +1,65 @@
 //! `grabbit list` and `grabbit info`: what packages.yaml lists and what the lock and the
 //! store hold for it. Read-only, no write guard.
 
-use crate::{Hold, Lock, OK_MARK, Paths, Pkg, Res, env_pkg, read_dir};
+use crate::{Hold, Lock, OK_MARK, Paths, Pkg, Res, env_pkg, read_dir, ui};
 use std::collections::BTreeMap;
 use std::fs;
 
-fn hold_note(p: &Pkg) -> String {
+/// What packages.yaml asks for: `latest`, or the hold.
+fn requested(p: &Pkg) -> String {
     match &p.hold {
-        Some(Hold::Keep) => " (held)".into(),
-        Some(Hold::Prefix(x)) => format!(" (held to {x})"),
-        None => String::new(),
+        Some(Hold::Keep) => "held".into(),
+        Some(Hold::Prefix(x)) => x.clone(),
+        None => "latest".into(),
     }
 }
 
-/// One line per package: name, source, locked version; then each environment's packages
-/// with the version its current generation has.
+/// One table, mise-style: Package, Version (the locked one, or the environment's current
+/// generation's), Source, Requested. Plain packages by source then name, then each environment.
 pub(super) fn list(plain: &BTreeMap<String, Pkg>, envs: &[env_pkg::Ctx], env_pkgs: &BTreeMap<String, Pkg>, lock: &BTreeMap<String, Lock>) -> Res<()> {
-    let w = plain.keys().chain(env_pkgs.keys()).map(|n| n.chars().count()).max().unwrap_or(0);
-    let version = |name: &str| lock.get(name).map_or("not installed", |l| l.version.as_str());
-    let vw = plain.keys().map(|n| version(n).chars().count()).max().unwrap_or(0);
-    let mut by_kind: BTreeMap<&str, Vec<(&String, &Pkg)>> = BTreeMap::new();
-    for (name, p) in plain {
-        by_kind.entry(p.kind().0).or_default().push((name, p));
-    }
-    for (kind, group) in by_kind {
-        println!("{kind}:");
-        for (name, p) in group {
-            println!("  {name:<w$}  {:<vw$}  {}{}", version(name), p.kind().1, hold_note(p));
-        }
+    // (package, version or None when missing, source, requested)
+    let mut rows: Vec<(String, Option<String>, String, String)> = Vec::new();
+    let mut by_kind: Vec<(&String, &Pkg)> = plain.iter().collect();
+    by_kind.sort_by_key(|(name, p)| (p.kind().0, name.as_str()));
+    for (name, p) in by_kind {
+        let (kind, id) = p.kind();
+        // a feed's whole URL would set the column's width; its host says where it comes from
+        let id = match kind {
+            "feed" => id.strip_prefix("https://").and_then(|u| u.split('/').next()).unwrap_or(id),
+            _ => id,
+        };
+        rows.push((name.clone(), lock.get(name).map(|l| l.version.clone()), format!("{kind}:{id}"), requested(p)));
     }
     for env in envs {
         let mine: Vec<&Pkg> = env_pkgs.values().filter(|p| p.kind().0 == env.name).collect();
-        if mine.is_empty() {
-            continue;
-        }
         let current = env.current_versions();
-        match &current {
-            Some((g, _)) => println!("{} (environment, generation {g}):", env.name),
-            None => println!("{} (environment, not built):", env.name),
-        }
+        let source = match &current {
+            Some((g, _)) => format!("{} (generation {g})", env.name),
+            None => format!("{} (not built)", env.name),
+        };
         for p in mine {
             let spec = p.kind().1;
-            let v = current.as_ref().and_then(|(_, vs)| vs.get(env.installed_name(spec))).map_or("not installed", String::as_str);
-            println!("  {spec:<w$}  {v}");
+            let v = current.as_ref().and_then(|(_, vs)| vs.get(env.installed_name(spec))).cloned();
+            rows.push((spec.to_string(), v, source.clone(), "latest".into()));
         }
+    }
+    const MISSING: &str = "missing";
+    let w = |i: usize, head: &str| {
+        rows.iter().map(|r| match i {
+            0 => r.0.chars().count(),
+            1 => r.1.as_deref().unwrap_or(MISSING).chars().count(),
+            _ => r.2.chars().count(),
+        }).chain([head.len()]).max().unwrap_or(0)
+    };
+    let (w0, w1, w2) = (w(0, "Package"), w(1, "Version"), w(2, "Source"));
+    let head = |s: &str, w: usize| ui::paint("3;35", format!("{s:<w$}"));
+    println!("{}  {}  {}  {}", head("Package", w0), head("Version", w1), head("Source", w2), ui::paint("3;35", "Requested"));
+    for (name, v, source, req) in &rows {
+        let version = match v {
+            Some(v) => ui::green(format!("{v:<w1$}")),
+            None => ui::red(format!("{MISSING:<w1$}")),
+        };
+        println!("{}  {version}  {source:<w2$}  {req}", ui::paint("34", format!("{name:<w0$}")));
     }
     Ok(())
 }

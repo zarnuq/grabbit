@@ -1,0 +1,23 @@
+---
+source: tests/cli.rs
+expression: "text.join(\"\\n\\n\")"
+---
+$ grabbit sync --dry-run
+exit: 0
+--- stdout
+link grabbit-run -> [ROOT]/data/grabbit/.grabbit-run
+env void: bootstrap from ghcr.io/void-linux/void-glibc:latest (no packages: image and package indexes only)
+--- store
+bin/
+
+
+$ grabbit sync
+exit: 1
+--- stderr
+error: env void: no image ghcr.io/void-linux/void-glibc:latest on ghcr.io (curl exited with exit status: 99)
+--- store
+.grabbit-run
+.lock
+bin/grabbit-run -> [ROOT]/data/grabbit/.grabbit-run
+void/.lock
+void/gens/

@@ -32,8 +32,9 @@ grabbit sync
 ```
 
 `install.sh` puts the newest static release binary (x86_64 or aarch64, built on every push to
-`main`) in `~/.local/bin` after checking its checksum, and the example config in place unless
-you already have one. To build from source instead, see [Installation](docs/Installation.md).
+`main`) in `~/.local/bin` after checking its checksum. If you have no config yet, it writes a
+starter that lists grabbit itself under `github:`, so `grabbit update` keeps grabbit current.
+It never runs `sync`. To build from source instead, see [Installation](docs/Installation.md).
 
 Environments also need `bwrap`, `unshare`, `curl`, `tar` and `hardlink`. They also need
 entries for you in `/etc/subuid` and `/etc/subgid`. grabbit writes its runner into the store
@@ -63,6 +64,9 @@ grabbit list              # every package, its source and installed version
 grabbit remove npm:prettier   # out of packages.yaml, then sync
 grabbit search            # full-screen picker over every source
 grabbit update            # newest versions, then sync
+grabbit rollback          # undo the last update of the plain packages
+grabbit x npm:cowsay hi   # run a package once, without adding it
+grabbit versions npm:prettier # upstream versions, for a hold prefix
 grabbit env arch rollback # back to the previous arch generation
 ```
 
@@ -91,4 +95,5 @@ runner/grabbit-run  the sandbox runner (bash + bwrap), embedded into grabbit at 
 raw/              grabbit-raw, the setuid raw-mode helper (separate crate)
 docs/             the documentation (published to the wiki by .github/workflows/wiki.yml)
 packages.example.yaml
+examples/         packages.yaml files for different uses: cli-basics, developer, desktop, pentest, verified, distros
 ```

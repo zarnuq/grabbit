@@ -1,0 +1,48 @@
+---
+source: tests/cli.rs
+expression: "[first, one_gone, section_empty].join(\"\\n\\n\")"
+---
+$ grabbit sync
+exit: 0
+--- stderr
+:: github (2) ✓ up to date
+--- store
+.history/1.lock
+.history/2.lock
+.lock
+bin/demo -> [ROOT]/data/grabbit/demo/1/demo
+bin/other -> [ROOT]/data/grabbit/other/2/other
+demo/1/.grabbit-ok
+demo/1/demo
+other/2/.grabbit-ok
+other/2/other
+
+
+$ grabbit sync
+exit: 0
+--- stderr
+:: github (1)
+  ✓ demo 1
+  - other
+--- store
+.history/1.lock
+.history/2.lock
+.history/3.lock
+.lock
+bin/demo -> [ROOT]/data/grabbit/demo/1/demo
+demo/1/.grabbit-ok
+demo/1/demo
+
+
+$ grabbit sync
+exit: 0
+--- stderr
+:: github (0)
+  - demo
+--- store
+.history/1.lock
+.history/2.lock
+.history/3.lock
+.history/4.lock
+.lock
+bin/

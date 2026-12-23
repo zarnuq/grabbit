@@ -8,7 +8,10 @@ wiki. `.github/workflows/release.yml` builds static musl binaries (x86_64, aarch
 on every push to main that touches code and publishes release `v<version>-<run number>`; the
 install docs fetch `releases/latest/download/grabbit-<arch>-unknown-linux-musl.tar.gz`, so
 keep those asset names. `install.sh` (curl | sh) fetches them too; it never overwrites an
-existing packages.yaml. A user-visible change updates the matching `docs/` page. `AGENTS.md` is a link to this
+existing packages.yaml. A user-visible change updates the matching `docs/` page. At every
+stopping point and after each major task, update the wiki: bring the `docs/` pages in line with
+everything changed since they were last touched (the wiki is copied from them, never edited).
+`AGENTS.md` is a link to this
 file. Git repo: github.com/zarnuq/grabbit (public); commits and pushes need the user's OK.
 
 ## Build and check
@@ -72,32 +75,64 @@ install -m755 target/release/grabbit ~/.local/bin/grabbit   # clippy and test do
   - Forges: `release` fetches a release from any of `FORGES` and normalises it to GitHub's
     shape (`tag_name`, `assets[].browser_download_url`, `tarball_url`), so `pick_asset`,
     `asset` and `build` are shared. GitLab maps `assets.links`; `GITHUB_TOKEN` only reaches
-    api.github.com.
+    api.github.com. `pick_asset_for` takes arch and libc so tests set them; its sort key puts
+    the musl and microarch-level terms where a glibc host's plain builds sort as before.
+    `picker_regressions_from_ubi` holds ubi's asset lists: a picker change runs against them.
   - go: `resolve` walks the package path up with `go list -m -json P@latest` (the user's
     GOPROXY/GOPRIVATE; only "no matching versions"/"not found" walks up); `install` runs
     `go install PATH@V`; both through `go_cmd` (module cache `<store>/.go`, `-modcacherw`).
     GitLab ids are gitlab.com only: a dotted first part is a legal group name, never a host. gem: `gem install --install-dir`,
     then sh shims (`GEM_HOME`) for the gemspec's own `executables` (`gem_executables`).
   - `hold` (`Hold::Keep` / `Hold::Prefix`): not in `install_spec`, so editing a hold never
-    reinstalls. `sync_one` treats a refresh of a Keep as held (`ui::Change::Held`) and
+    reinstalls. `prepare_one` treats a refresh of a Keep as held (`ui::Change::Held`) and
     re-resolves a lock outside a prefix; `resolve` picks the prefix's newest from each
     source's version list (`newest_held`, numeric-aware `version_key`).
   - `remove` (main.rs) maps SOURCE:ID or a key to the YAML key and calls
     `search::remove_from_yaml` (the key's line plus everything more indented) or
     `remove_lib_from_yaml`; `save_edit` checks the result loads before renaming it over.
-  - The package sources, `sync_one`, `update`, `check`, and `prune`, which skips environment
-    store dirs, `bin` and dot-entries.
+  - The package sources, `sync`, `update`, `check`, and `prune`, which skips environment
+    store dirs, `bin`, `share` and dot-entries.
+  - `sync`: `prepare_all` runs `prepare_one` (resolve + install into the package's own store
+    dir) on up to 8 scoped threads (`SERIAL_KINDS` flathub and cargo one at a time; curl goes
+    quiet); `commit_one` then links, locks and prints on the main thread in group order.
+    Nothing in `prepare_one` may touch the lock, the profile or a shared path.
+  - Hashes: `asset_hash` takes the forge `digest`, else the asset's line in a checksum file in
+    the release (`is_checksum_file`, `checksum_for`). `verify:` (`verify_spec_ok`,
+    `verify_signature`: `gh attestation verify` or `minisign` with `<url>.minisig`) runs after
+    the hash check, before unpacking; it joins `install_spec` only when set, so existing specs
+    don't change.
+  - `ref` (forge entries with `build`): `ref_commit` resolves the branch/tag/commit through the
+    forge's commits API to a sha and that commit's tarball; version `REF-sha7`. Joins
+    `install_spec` only when set, like `verify`; `git_ref_ok` bars anything unsafe in a URL.
+  - Environments without packages: `sync` runs `Ctx::sync_empty` (bootstrap's generation 0 and
+    indexes, current = 0, nothing exported); dry-run uses `preview_empty`. A deleted section's
+    store dir goes in `prune`.
+  - Removals: `Lock.source` records the section; `sync` lists a removed package (`-`) in that
+    group and passes it to `prune` as `reported`; locks without `source` fall back to prune's
+    "removed" list. Env builds: `tee` feeds `Progress`, one in-place line on a terminal only.
+  - `options:` (top-level, in RESERVED; `Options`, `read_options`): `completions`/`manpages`,
+    both off. `refresh_share` rebuilds `<store>/share` from forge/feed installs and swaps it
+    in like the profile; both off removes it.
   - `refresh_profile` builds the profile and removes legacy links from `$XDG_BIN_HOME`.
   - `dest` (github/feed): `link_dest` points the path at the install's single top-level dir
     (else the install dir), never over something grabbit didn't link; the lock records it so
-    `sync_one` and the removal loop in `sync` unlink a moved or dropped dest. With `dest` and
+    `commit_one` and the removal loop in `sync` unlink a moved or dropped dest. With `dest` and
     no `bin`, nothing goes on PATH.
   - pypi `libs:` entries: one venv for a library list. `resolve_libs` has pip resolve the whole
     list in a throwaway venv (`--dry-run --report`); the lock keeps every pin, and the version is
     `<list hash>-<pins hash>`, so an edited list re-resolves on plain `sync`. Install is
     `pip install --no-deps <pins>`. `python`/`python3` link to sh shims (a symlinked venv python
     doesn't find its venv). Every pypi venv uses `/usr/bin/python3` (`PYTHON`), never PATH's.
-- `src/list.rs`: `grabbit list` and `info`, read-only like `why`.
+- `src/history.rs`: `record` (called in `sync` after the lock is saved, before `prune`) saves a
+  changed lock as `<store>/.history/N.lock`, last `KEEP`; `kept_dirs` is what `prune` and the
+  dry-run keep for those. `rollback` passes the merged generation to `sync` as `pins`, which
+  only `prepare_all` reads, so output and the lock still compare against the current lock.
+- `src/x.rs`: `grabbit x`, split off in `cli()` before argument parsing (args reach the command
+  unparsed). Installs through `prepare_one` with a `Paths` whose store is `<store>/.x`, its own
+  `x.lock` and `.lock` guard (not the store's write guard, so it runs during a sync); `x::prune`
+  runs at the end of `sync`. `versions`/`print_versions` (main.rs) share the per-source version
+  lists with hold-prefix resolution (`releases`, `npm_versions`, `go_module`, ...).
+- `src/list.rs`: `grabbit list` (one mise-style table: Package, Version, Source, Requested) and `info`, read-only like `why`.
 - `src/search.rs`: `grabbit search` and `add`. Every source returns `Hit`s; remotes (npm,
   crates.io, PyPI exact name, the AUR per pacman env) run in scoped threads with a curl
   timeout and an hour's cache; environments use `Ctx::search_pkgs` (`apt-cache search` +
@@ -124,7 +159,7 @@ install -m755 target/release/grabbit ~/.local/bin/grabbit   # clippy and test do
 - Flathub: the `flathub:` section (src `flathub:APP.ID`, checked by `flathub_id_ok`) shells out to the
   host `flatpak --user`. `resolve` parses `LC_ALL=C flatpak remote-info` (version = app
   version + 10 hex of the commit, `hash` = full commit, `url` = the app id, so a changed id
-  re-resolves in `sync_one`); `install` runs on every sync for flathub (re-pins hand updates):
+  re-resolves in `prepare_one`); `install` runs on every sync for flathub (re-pins hand updates):
   installs if missing, then `update --commit=` when the installed commit differs, and writes
   `flatpak-id` plus the `flatpak-run` launcher (`bins` links it like `appimage-run`). `export_flatpak_desktop` copies
   `$XDG_DATA_HOME/flatpak/exports/share/applications/ID.desktop` with the largest hicolor
@@ -151,6 +186,12 @@ install -m755 target/release/grabbit ~/.local/bin/grabbit   # clippy and test do
   `conf_body` drops like `locales=()`. `display`/`gpu` render only when not `auto`, so old
   configs don't rebuild. The runner reads `display` from gen.runtime: x11 unsets
   WAYLAND_DISPLAY, else sets `ELECTRON_OZONE_PLATFORM_HINT=auto` on Wayland.
+- GPU: the runner binds every host NVIDIA library (ELF class decides `nvidia` or `nvidia/32`, read
+  with `read -N5`, no forks) plus its icd/egl/gbm configs onto a tmpfs at `/usr/lib/kbinbox/nvidia`
+  and sets the loader vars. pacman: `MULTILIB` adds [multilib] (x86_64) in builds and bootstrap;
+  EXTRAS lines `@virtual pkg` are provider picks (`PACMAN_APPLY`: name `pkg` in the transaction
+  when pacman's default provider of `virtual` is in the dependency closure); other backends' loops
+  skip them, since `@x` is never installed.
 - Host commands win: `populate_bins` skips a name the host has in /usr/bin, /bin, /usr/sbin or
   /sbin unless it is a listed package's name or under its `bin:` (logged as "left to the host").
 - `glob_path` (main.rs): `*` in a `bin` path component, numeric-aware newest match. Feed

@@ -216,3 +216,67 @@ fn read_only_commands_leave_the_store_alone() {
         assert!(!f.path("data/grabbit/.lock").exists(), "grabbit {} created the writer lock", args.join(" "));
     }
 }
+
+// ---------- options: completions and man pages ----------
+
+#[test]
+fn completions_and_manpages_are_opt_in() {
+    let f = Fixture::new();
+    f.seed();
+    f.write("data/grabbit/demo/1/complete/_demo", "#compdef demo\n");
+    f.write("data/grabbit/demo/1/complete/demo.bash", "complete -F _demo demo\n");
+    f.write("data/grabbit/demo/1/complete/demo.fish", "complete -c demo\n");
+    f.write("data/grabbit/demo/1/lib/helpers.bash", "say() { echo hi; }\n");
+    f.write("data/grabbit/demo/1/doc/demo.1", ".TH DEMO 1\n");
+    f.write("data/grabbit/demo/1/lib/libdemo.so.1", "\x7fELF");
+    f.write("data/grabbit/demo/1/node_modules/x/x.1", ".TH X 1\n");
+    f.manifest("github:\n  demo: o/demo\n");
+    let off = f.transcript(&["sync"]);
+    f.manifest("options:\n  completions: true\n  manpages: true\ngithub:\n  demo: o/demo\n");
+    let on = f.transcript(&["sync"]);
+    f.manifest("options:\n  manpages: false\ngithub:\n  demo: o/demo\n");
+    let off_again = f.transcript(&["sync"]);
+    f.manifest("options:\n  colour: true\ngithub:\n  demo: o/demo\n");
+    let bad = f.transcript(&["sync"]);
+    f.manifest("github:\n  demo: o/demo\nshare:\n  image: alpine\n");
+    let env_named_share = f.transcript(&["sync", "--dry-run"]);
+    insta::with_settings!({ prepend_module_to_snapshot => false }, {
+        insta::assert_snapshot!("completions_and_manpages", [off, on, off_again, bad, env_named_share].join("\n\n"));
+    });
+}
+
+#[test]
+fn a_removed_package_shows_in_its_section() {
+    let f = Fixture::new();
+    f.seed();
+    f.install("other", "2", "other");
+    f.manifest("github:\n  demo: o/demo\n  other: o/other\n");
+    let first = f.transcript(&["sync"]); // records each package's section in the lock
+    f.manifest("github:\n  demo: o/demo\n");
+    let one_gone = f.transcript(&["sync"]);
+    f.manifest("npm:\n");
+    let section_empty = f.transcript(&["sync"]);
+    insta::with_settings!({ prepend_module_to_snapshot => false }, {
+        insta::assert_snapshot!("removed_in_section", [first, one_gone, section_empty].join("\n\n"));
+    });
+}
+
+#[test]
+fn bootstrap_adds_a_module_section() {
+    let f = Fixture::new();
+    f.manifest("# mine\ngithub:\n  demo: o/demo\n");
+    let unknown = f.transcript(&["env", "nope", "bootstrap"]);
+    // the fixture's curl fails, so the image pull does; the section is added first
+    let void = f.transcript(&["env", "void", "bootstrap"]);
+    let config = fs::read_to_string(f.path("config/grabbit/packages.yaml")).unwrap();
+    insta::with_settings!({ prepend_module_to_snapshot => false }, {
+        insta::assert_snapshot!("bootstrap_adds_section", [unknown, void, format!("--- packages.yaml\n{config}")].join("\n\n"));
+    });
+}
+
+#[test]
+fn an_empty_section_is_bootstrapped() {
+    let f = Fixture::new();
+    f.manifest("void:\n  packages:\n");
+    snap("empty_section", &f, &[&["sync", "--dry-run"], &["sync"]]);
+}

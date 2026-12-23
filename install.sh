@@ -2,7 +2,7 @@
 # Installs the newest grabbit release binary:
 #   curl -fsSL https://raw.githubusercontent.com/zarnuq/grabbit/main/install.sh | sh
 # GRABBIT_BIN sets the install dir (default ~/.local/bin). An existing packages.yaml is never
-# touched; without one, the example config is put in place for you to edit.
+# touched; without one, a starter that lists grabbit itself is written. It never runs sync.
 set -eu
 
 main() {
@@ -41,8 +41,17 @@ main() {
         echo "kept $config/packages.yaml"
     else
         mkdir -p "$config"
-        curl -fsSL -o "$config/packages.yaml" "https://raw.githubusercontent.com/$repo/main/packages.example.yaml"
-        echo "wrote the example config to $config/packages.yaml: edit it, then run grabbit sync"
+        cat >"$config/packages.yaml.new" <<EOF
+# grabbit: what you want installed. grabbit sync makes the disk match.
+# Examples for every source and environment:
+#   https://github.com/$repo/tree/main/examples
+#   https://github.com/$repo/blob/main/docs/Configuration.md
+
+github:
+  grabbit: $repo   # grabbit keeps itself updated: grabbit update
+EOF
+        mv "$config/packages.yaml.new" "$config/packages.yaml"
+        echo "wrote a starter config to $config/packages.yaml"
     fi
 
     case :$PATH: in
@@ -53,6 +62,8 @@ main() {
         *":$profile:"*) ;;
         *) echo "note: add the profile to PATH: export PATH=\"$profile:\$PATH\"" ;;
     esac
+    echo
+    echo "next: tailor $config/packages.yaml to your liking, then run: grabbit sync"
 }
 
 die() {

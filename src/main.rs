@@ -3,7 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::io::Write;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::os::unix::process::CommandExt;
@@ -14,12 +14,14 @@ use std::{env, fs};
 mod doctor;
 mod env_pkg;
 mod help;
+mod history;
 mod list;
 mod preview;
 mod search;
 mod tui;
 mod ui;
 mod why;
+mod x;
 
 type Res<T> = Result<T, String>;
 
@@ -61,6 +63,34 @@ struct Pkg {
     /// `true`: keep the locked version (update skips it); `"1.2"`: newest version in 1.2.x
     #[serde(default, deserialize_with = "hold_spec")]
     hold: Option<Hold>,
+    /// download sources: also check the download's signature before unpacking it:
+    /// `attestation` (GitHub artifact attestation, through `gh`), `attestation:OWNER/REPO` for a
+    /// feed, or `minisign:PUBLIC_KEY` (the `<url>.minisig` beside it)
+    verify: Option<String>,
+    /// forge entries with `build`: build this branch, tag or commit instead of the latest
+    /// release; the lock pins the commit, `update` moves to the ref's newest
+    r#ref: Option<String>,
+}
+
+/// The top-level `options:` section: grabbit-wide switches, all off by default.
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct Options {
+    /// link shell completions shipped in release archives into <store>/share
+    #[serde(default)]
+    completions: bool,
+    /// link man pages shipped in release archives into <store>/share/man
+    #[serde(default)]
+    manpages: bool,
+}
+
+fn read_options(path: &Path) -> Res<Options> {
+    let text = fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let raw: BTreeMap<String, serde_norway::Value> = serde_norway::from_str::<Option<_>>(&text).map_err(|e| e.to_string())?.unwrap_or_default();
+    match raw.get("options") {
+        None | Some(serde_norway::Value::Null) => Ok(Options::default()),
+        Some(v) => serde_norway::from_value(v.clone()).map_err(|e| format!("{}: options: {e}", path.display())),
+    }
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -149,6 +179,9 @@ struct Lock {
     /// the dest link this version made, so a removed or moved dest is cleaned up
     #[serde(skip_serializing_if = "Option::is_none")]
     dest: Option<String>,
+    /// the packages.yaml section it was listed in, so a removal shows under it
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source: Option<String>,
 }
 
 struct Paths {
@@ -201,6 +234,14 @@ fn main() {
 
 fn cli() -> Res<()> {
     let raw_args: Vec<_> = env::args_os().skip(1).collect();
+    // `x`: everything after the package goes to its command, unparsed (even --help)
+    if raw_args.first().is_some_and(|a| a == "x") {
+        if raw_args.len() == 1 || (raw_args.len() == 2 && (raw_args[1] == "-h" || raw_args[1] == "--help")) {
+            print!("{}", help::render(&["x"], true).unwrap_or_default());
+            return Ok(());
+        }
+        return x::cli(&raw_args[1..]);
+    }
     let (options, run_args) = match raw_args.as_slice() {
         [env, _, run, separator, command @ ..] if env == "env" && run == "run" && separator == "--" => (&raw_args[..3], Some(command)),
         _ => (raw_args.as_slice(), None),
@@ -210,7 +251,7 @@ fn cli() -> Res<()> {
     if run_args.is_none() && let Some(code) = help_or_version(&args) {
         std::process::exit(code);
     }
-    if !matches!(cmd, Some("sync" | "update" | "check" | "env" | "search" | "add" | "remove" | "list" | "info" | "doctor" | "why")) {
+    if !matches!(cmd, Some("sync" | "update" | "check" | "env" | "search" | "add" | "remove" | "list" | "info" | "doctor" | "why" | "versions" | "history" | "rollback")) {
         let what = cmd.unwrap_or_default();
         eprintln!("{}", help::error(&format!("unrecognized subcommand '{what}'"), "grabbit [OPTIONS] <COMMAND>"));
         std::process::exit(2);
@@ -241,8 +282,27 @@ fn cli() -> Res<()> {
     if cmd == Some("remove") && args.len() != 2 {
         return Err(help::usage_error("give one SOURCE:NAME, as grabbit list shows it", "grabbit remove <SOURCE:NAME>"));
     }
+    if cmd == Some("history") && args.len() != 1 {
+        return Err(help::usage_error(&format!("unexpected argument '{}'", args[1]), "grabbit history"));
+    }
+    let rollback_to = match (cmd, &args[1..]) {
+        (Some("rollback"), []) => None,
+        (Some("rollback"), [n]) => Some(n.parse::<u64>().map_err(|_| help::usage_error(&format!("'{n}' is not a generation number"), "grabbit rollback [N]"))?),
+        (Some("rollback"), _) => return Err(help::usage_error("give at most one generation", "grabbit rollback [N]")),
+        _ => None,
+    };
+    let versions_all = args.iter().any(|a| a == "--all");
+    if cmd == Some("versions") {
+        let words: Vec<&String> = args[1..].iter().filter(|a| *a != "--all").collect();
+        if let Some(bad) = words.iter().find(|a| a.starts_with('-')) {
+            return Err(help::usage_error(&format!("unexpected argument '{bad}'"), "grabbit versions [OPTIONS] <SOURCE:NAME|KEY>"));
+        }
+        if words.len() != 1 {
+            return Err(help::usage_error("give one package", "grabbit versions [OPTIONS] <SOURCE:NAME|KEY>"));
+        }
+    }
     let guard = match cmd {
-        Some("sync" | "update" | "env" | "add" | "remove") if !dry_run && run_args.is_none() => Some(paths.write_guard()?),
+        Some("sync" | "update" | "env" | "add" | "remove" | "rollback") if !dry_run && run_args.is_none() => Some(paths.write_guard()?),
         _ => None,
     };
     let (pkgs, envs) = if cmd == Some("doctor") && !paths.config.try_exists().map_err(|e| format!("{}: {e}", paths.config.display()))? {
@@ -357,15 +417,19 @@ fn cli() -> Res<()> {
         Err(e) => return Err(format!("{}: {e}", paths.lock.display())),
     };
     for (name, entry) in &lock {
-        let artifact_ok = entry.artifact.as_deref().is_none_or(|a| {
-            a.strip_prefix(".artifact-").is_some_and(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
-        });
-        if !artifact_ok || !valid_version(&entry.version) {
+        if !lock_entry_ok(entry) {
             return Err(format!("{}: invalid artifact or version for {name}", paths.lock.display()));
         }
     }
     // Environments with no packages are left alone (and keep their generations).
     let used: Vec<&str> = envs.keys().map(String::as_str).filter(|e| env_pkgs.values().any(|p| p.kind().0 == *e)).collect();
+    if cmd == Some("history") {
+        return history::list(&paths, &lock);
+    }
+    if cmd == Some("versions") {
+        let spec = args[1..].iter().find(|a| *a != "--all").expect("checked above");
+        return print_versions(spec, &plain, &envs, &lock, versions_all);
+    }
     if dry_run || matches!(cmd, Some("doctor" | "why" | "list" | "info")) {
         let contexts = env_names.iter().map(|name| context(name, paths.store.join(".grabbit-run"))).collect::<Res<Vec<_>>>()?;
         return match cmd {
@@ -390,7 +454,9 @@ fn cli() -> Res<()> {
                             }
                         }
                     } else {
-                        Some(env.bin_dir())
+                        let (line, bin) = env.preview_empty();
+                        environment_changes.extend(line.map(|l| format!("env {}: {l}", env.name)));
+                        bin
                     };
                     exports.push((env, bin));
                 }
@@ -409,11 +475,16 @@ fn cli() -> Res<()> {
     let mut failed = Vec::new();
     match cmd {
         Some("sync") => {
-            if let Err(e) = sync(&paths, &plain, &mut lock, &[], &env_names) {
+            if let Err(e) = sync(&paths, &plain, &mut lock, &[], &env_names, None) {
                 failed.push(e);
             }
-            for e in &used {
-                if let Err(err) = ctx(e).and_then(|c| c.report(|| c.sync())) {
+            for e in &env_names {
+                // a section with no packages is bootstrapped: searchable, nothing exported
+                let r = match used.contains(e) {
+                    true => ctx(e).and_then(|c| c.report(|| c.sync())),
+                    false => ctx(e).and_then(|c| c.sync_empty()),
+                };
+                if let Err(err) = r {
                     failed.push(format!("env {e}: {err}"));
                 }
             }
@@ -426,16 +497,27 @@ fn cli() -> Res<()> {
                     (true, _, _) => names.push(n.as_str()),
                     (_, Some(p), _) => update_envs.push(p.kind().0),
                     (_, _, true) => update_envs.push(n.as_str()),
-                    _ => return Err(format!("unknown package {n}")),
+                    // a source (`feed`, `github:`): every package from it
+                    _ if SOURCES.contains(&n.trim_end_matches(':')) => {
+                        let src = n.trim_end_matches(':');
+                        let from: Vec<&str> = plain.iter().filter(|(_, p)| p.kind().0 == src).map(|(k, _)| k.as_str()).collect();
+                        if from.is_empty() {
+                            return Err(format!("no packages from {src} in packages.yaml"));
+                        }
+                        names.extend(from);
+                    }
+                    _ => return Err(format!("unknown package, environment or source {n}")),
                 }
             }
             if args.len() == 1 {
                 names = plain.keys().map(String::as_str).collect();
                 update_envs = used.clone();
             }
+            names.sort();
+            names.dedup();
             update_envs.sort();
             update_envs.dedup();
-            if let Err(e) = sync(&paths, &plain, &mut lock, &names, &env_names) {
+            if let Err(e) = sync(&paths, &plain, &mut lock, &names, &env_names, None) {
                 failed.push(e);
             }
             for e in update_envs {
@@ -444,10 +526,46 @@ fn cli() -> Res<()> {
                 }
             }
         }
+        Some("rollback") => {
+            let (g, generation) = history::target(&paths, rollback_to)?;
+            eprintln!("{}", ui::step(format!("rolling back to generation {g}")));
+            for (name, entry) in &generation {
+                let edited = plain.get(name).is_some_and(|p| install_spec(p).is_ok_and(|s| entry.spec.as_ref().is_some_and(|old| *old != s)));
+                let outside = plain.get(name).is_some_and(|p| matches!(&p.hold, Some(Hold::Prefix(x)) if !hold_matches(x, &entry.version)));
+                if edited {
+                    eprintln!("{} {name}: its packages.yaml entry changed since generation {g}, so it resolves again", ui::yellow("warning:"));
+                } else if outside {
+                    eprintln!("{} {name}: {} is outside its hold in packages.yaml, so it resolves again", ui::yellow("warning:"), entry.version);
+                }
+            }
+            let back = history::merge(&lock, generation, |n| plain.contains_key(n));
+            if let Err(e) = sync(&paths, &plain, &mut lock, &[], &env_names, Some(&back)) {
+                failed.push(e);
+            }
+        }
         Some("check") => {
             let notify = args.iter().any(|a| a == "--notify");
             let env_news: Vec<String> = used.iter().filter_map(|e| ctx(e).and_then(|c| c.check()).unwrap_or_else(|err| Some(format!("env {e}: {err}")))).collect();
             return check(&plain, &lock, notify, env_news);
+        }
+        // `env void bootstrap` for a module packages.yaml doesn't list yet: add its section, then
+        // run again on the new manifest
+        _ if args.get(2).is_some_and(|c| c == "bootstrap") && args.get(1).is_some_and(|n| !envs.contains_key(n) && env_pkg::module(n).is_some()) => {
+            let name = &args[1];
+            let text = fs::read_to_string(&paths.config).unwrap_or_default();
+            let sep = if text.is_empty() || text.ends_with("\n\n") { "" } else if text.ends_with('\n') { "\n" } else { "\n\n" };
+            let new = format!("{text}{sep}{name}:                     # the {name} module; add packages here, then grabbit sync\n  packages:\n");
+            let tmp = paths.config.with_extension("yaml.new");
+            fs::write(&tmp, &new).map_err(|e| e.to_string())?;
+            if let Err(e) = load_manifest(&tmp).and_then(|(_, envs)| envs.contains_key(name).then_some(()).ok_or(format!("{name} did not load as an environment"))) {
+                let _ = fs::remove_file(&tmp);
+                return Err(e);
+            }
+            fs::rename(&tmp, &paths.config).map_err(|e| e.to_string())?;
+            eprintln!("{}", ui::step(format!("added {name}: to {}", paths.config.display())));
+            drop(guard); // the new process takes the store lock and reads the new manifest
+            let me = env::current_exe().map_err(|e| e.to_string())?;
+            return Err(format!("{}", Command::new(me).args(&args).exec()));
         }
         _ => {
             let r = env_cmd(&args[1..], &ctx, &envs);
@@ -683,7 +801,8 @@ where
 {
     let names: Vec<&str> = envs.keys().map(String::as_str).collect();
     if let Some(name) = args.first().filter(|n| !envs.contains_key(n.as_str())) {
-        let msg = format!("unrecognized environment '{name}' [possible values: {}]", names.join(", "));
+        let modules: Vec<&str> = env_pkg::MODULES.iter().map(|m| m.name).filter(|m| !envs.contains_key(*m)).collect();
+        let msg = format!("unrecognized environment '{name}' [possible values: {}] (or bootstrap a new one: grabbit env {{{}}} bootstrap)", names.join(", "), modules.join(","));
         return Err(help::usage_error(&msg, "grabbit env <NAME> <COMMAND>"));
     }
     let [name, cmd, rest @ ..] = args else {
@@ -789,6 +908,9 @@ fn load_manifest(path: &Path) -> Res<(BTreeMap<String, Pkg>, BTreeMap<String, en
     if let Some(k) = defaults.keys().find(|k| ["packages", "module"].contains(&k.as_str())) {
         return Err(file(format!("defaults: {k} belongs in an environment section")));
     }
+    if let Some(o) = raw.remove("options").filter(|o| !o.is_null()) {
+        serde_norway::from_value::<Options>(o).map_err(|e| file(format!("options: {e}")))?;
+    }
     for (section, body) in raw {
         let mut entries = section_map(&section, body)?;
         if SOURCES.contains(&section.as_str()) {
@@ -814,8 +936,25 @@ fn load_manifest(path: &Path) -> Res<(BTreeMap<String, Pkg>, BTreeMap<String, en
                 if p.build.is_some() && !forge {
                     return Err(at("build is only for github, gitlab, codeberg and forgejo entries"));
                 }
+                if let Some(r) = &p.r#ref {
+                    if !forge || p.build.is_none() {
+                        return Err(at("ref builds a branch, tag or commit: it is for github, gitlab, codeberg and forgejo entries with build"));
+                    }
+                    if !git_ref_ok(r) {
+                        return Err(at("ref is a branch, tag or commit name (letters, digits, . _ / -)"));
+                    }
+                    if matches!(p.hold, Some(Hold::Prefix(_))) {
+                        return Err(at("a version prefix hold doesn't go with ref (hold: true keeps the locked commit)"));
+                    }
+                }
                 if p.dest.is_some() && !forge && section != "feed" {
                     return Err(at("dest is only for github, gitlab, codeberg, forgejo and feed entries"));
+                }
+                if let Some(v) = &p.verify {
+                    if !forge && !["appimage", "feed"].contains(&section.as_str()) {
+                        return Err(at("verify is only for github, gitlab, codeberg, forgejo, appimage and feed entries"));
+                    }
+                    verify_spec_ok(&section, v, p.build.is_some()).map_err(|e| at(&e))?;
                 }
                 if matches!(p.hold, Some(Hold::Prefix(_))) && (["feed", "flathub"].contains(&section.as_str()) || p.libs.is_some()) {
                     return Err(at("a version prefix hold is not for feed, flathub or libs entries (hold: true keeps the locked version)"));
@@ -847,7 +986,7 @@ fn load_manifest(path: &Path) -> Res<(BTreeMap<String, Pkg>, BTreeMap<String, en
                     source_id_ok(&section, &id).map_err(|e| at(&e))?;
                     p.src = format!("{section}:{id}");
                 }
-                if name.starts_with('.') || name.contains('/') || ["bin", "bin.new", "bin.old"].contains(&name.as_str()) {
+                if name.starts_with('.') || name.contains('/') || ["bin", "bin.new", "bin.old", "share"].contains(&name.as_str()) {
                     return Err(at("this name is taken by grabbit's own store layout"));
                 }
                 if pkgs.insert(name.clone(), p).is_some() {
@@ -895,7 +1034,7 @@ fn load_manifest(path: &Path) -> Res<(BTreeMap<String, Pkg>, BTreeMap<String, en
                 m @ Value::Mapping(_) => serde_norway::from_value::<Pkg>(m).map_err(|e| at(&e.to_string()))?,
                 _ => return Err(at(&format!("use `{pkg}:` or `{pkg}: {{ testcmd: ..., bin: [...] }}`"))),
             };
-            if !p.src.is_empty() || p.libs.is_some() || p.dest.is_some() || p.asset.is_some() || p.version.is_some() || p.url.is_some() || p.hash.is_some() || p.build.is_some() || p.hold.is_some() {
+            if !p.src.is_empty() || p.libs.is_some() || p.dest.is_some() || p.asset.is_some() || p.version.is_some() || p.url.is_some() || p.hash.is_some() || p.build.is_some() || p.hold.is_some() || p.verify.is_some() || p.r#ref.is_some() {
                 return Err(at("an environment package takes bin and testcmd only"));
             }
             pkgs.insert(format!("{section}/{pkg}"), Pkg { src: format!("{section}:{pkg}"), ..p });
@@ -906,9 +1045,15 @@ fn load_manifest(path: &Path) -> Res<(BTreeMap<String, Pkg>, BTreeMap<String, en
 }
 
 /// `envs`: environment names, whose store dirs prune must leave alone.
-fn sync(paths: &Paths, pkgs: &BTreeMap<String, Pkg>, lock: &mut BTreeMap<String, Lock>, refresh: &[&str], envs: &[&str]) -> Res<()> {
+/// `pins`: the versions to install instead of the lock's (a rollback); output and the lock
+/// still compare against `lock`.
+fn sync(paths: &Paths, pkgs: &BTreeMap<String, Pkg>, lock: &mut BTreeMap<String, Lock>, refresh: &[&str], envs: &[&str], pins: Option<&BTreeMap<String, Lock>>) -> Res<()> {
     let mut failed = Vec::new();
     let mut linked = Vec::new();
+    // the first sync with history: save the lock as it was, so this sync can be rolled back
+    if let Err(e) = history::seed(paths, lock) {
+        eprintln!("{} history not saved: {e}", ui::yellow("warning:"));
+    }
     let mut owner: BTreeMap<String, &str> = BTreeMap::new();
     let mut clashes = Vec::new();
     // Grouped by source, so the output reads as one list per package manager.
@@ -916,11 +1061,28 @@ fn sync(paths: &Paths, pkgs: &BTreeMap<String, Pkg>, lock: &mut BTreeMap<String,
     for (name, pkg) in pkgs {
         groups.entry(pkg.kind().0).or_default().push((name, pkg));
     }
+    // packages gone from packages.yaml, shown in the section they were in (a lock from before
+    // sections were recorded leaves them to prune's "removed" list)
+    let mut gone: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (name, l) in lock.iter().filter(|(n, _)| !pkgs.contains_key(*n)) {
+        if let Some(src) = &l.source {
+            gone.entry(src.clone()).or_default().push(name.clone());
+        }
+    }
+    for kind in gone.keys() {
+        groups.entry(kind.as_str()).or_default();
+    }
+    let reported: Vec<&str> = gone.values().flatten().map(String::as_str).collect();
     let width = pkgs.keys().map(|n| n.chars().count()).max().unwrap_or(0);
+    // Resolve, download and unpack in parallel (each into its own store dir); link and write
+    // the lock one package at a time, in order, below.
+    let order: Vec<(&String, &Pkg)> = groups.values().flatten().copied().collect();
+    let mut prepared = prepare_all(paths, &order, pins.unwrap_or(lock), refresh);
     for (kind, group) in groups {
         let mut out = ui::Group::new(kind, format!("({})", group.len()), width);
         for (name, pkg) in group {
-            match sync_one(paths, name, pkg, lock, refresh.contains(&name.as_str()), &mut out) {
+            let prep = prepared.remove(name.as_str()).unwrap_or_else(|| Err("not prepared".into()));
+            match prep.and_then(|prep| commit_one(paths, name, pkg, prep, lock, &mut out)) {
                 Ok(bins) => {
                     // packages link in this order, so a later one takes the command over
                     for b in &bins {
@@ -943,6 +1105,9 @@ fn sync(paths: &Paths, pkgs: &BTreeMap<String, Pkg>, lock: &mut BTreeMap<String,
                 }
             }
         }
+        for name in gone.get(kind).into_iter().flatten() {
+            out.line(ui::pkg_line(name, width, ui::Change::Gone), true);
+        }
         out.finish();
     }
     for c in clashes {
@@ -953,21 +1118,67 @@ fn sync(paths: &Paths, pkgs: &BTreeMap<String, Pkg>, lock: &mut BTreeMap<String,
         .collect();
     lock.retain(|name, _| pkgs.contains_key(name));
     save_lock(paths, lock)?;
+    // before prune, which keeps the store dirs of every saved generation
+    if let Err(e) = history::record(paths, lock) {
+        eprintln!("{} history not saved: {e}", ui::yellow("warning:"));
+    }
     for (dest, dir) in removed {
         unlink_dest(&dest, &dir);
     }
-    prune(paths, pkgs, lock, &linked, envs);
+    prune(paths, pkgs, lock, &linked, envs, &reported);
+    x::prune(paths);
+    if let Err(e) = read_options(&paths.config).and_then(|o| refresh_share(paths, pkgs, lock, &o)) {
+        eprintln!("{} completions and man pages not updated: {e}", ui::yellow("warning:"));
+    }
     match failed.is_empty() {
         true => Ok(()),
         false => Err(format!("failed: {}", failed.join(", "))),
     }
 }
 
-/// Install and link one package; return the command names it links.
-/// The lock entry only changes once the new version is in place,
-/// so a failed update leaves the old version installed and linked.
-fn sync_one(paths: &Paths, name: &str, pkg: &Pkg, lock: &mut BTreeMap<String, Lock>, refresh: bool, out: &mut ui::Group) -> Res<Vec<String>> {
-    let old = lock.get(name);
+/// A package resolved and installed into its store dir, not yet linked or locked.
+struct Prepared {
+    want: Lock,
+    dir: PathBuf,
+    replacement: bool,
+    held: bool,
+}
+
+/// Kinds whose installs must not overlap each other: flatpak's one installation, and cargo
+/// builds that each take every core.
+const SERIAL_KINDS: &[&str] = &["flathub", "cargo"];
+static QUIET_DOWNLOADS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// `prepare_one` for every package on a few worker threads. Nothing here touches the lock,
+/// the profile or another package's store dir.
+fn prepare_all<'a>(paths: &Paths, order: &[(&'a String, &Pkg)], lock: &BTreeMap<String, Lock>, refresh: &[&str]) -> BTreeMap<&'a str, Res<Prepared>> {
+    use std::sync::{Mutex, atomic::{AtomicUsize, Ordering}};
+    let next = AtomicUsize::new(0);
+    let results = Mutex::new(BTreeMap::new());
+    // the serial kinds go one by one on a worker of their own, so they never hold up the rest
+    let (serial, parallel): (Vec<_>, Vec<_>) = order.iter().partition(|(_, p)| SERIAL_KINDS.contains(&p.kind().0));
+    let workers = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 8).min(parallel.len());
+    // several curl progress bars on one terminal are noise
+    QUIET_DOWNLOADS.store(workers + usize::from(!serial.is_empty()) > 1, Ordering::Relaxed);
+    let prepare = |(name, pkg): &(&'a String, &Pkg)| {
+        let r = prepare_one(paths, name, pkg, lock.get(name.as_str()), refresh.contains(&name.as_str()));
+        results.lock().unwrap_or_else(|e| e.into_inner()).insert(name.as_str(), r);
+    };
+    std::thread::scope(|s| {
+        s.spawn(|| serial.iter().for_each(&prepare));
+        for _ in 0..workers {
+            s.spawn(|| {
+                while let Some(job) = parallel.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    prepare(job);
+                }
+            });
+        }
+    });
+    results.into_inner().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Resolve one package and install it into its store dir if it isn't there yet.
+fn prepare_one(paths: &Paths, name: &str, pkg: &Pkg, old: Option<&Lock>, refresh: bool) -> Res<Prepared> {
     let spec = install_spec(pkg)?;
     let spec_changed = old.is_some_and(|o| o.spec.as_ref().is_some_and(|s| s != &spec));
     // hold: true keeps what is locked; a prefix hold re-resolves a lock outside it
@@ -993,6 +1204,25 @@ fn sync_one(paths: &Paths, name: &str, pkg: &Pkg, lock: &mut BTreeMap<String, Lo
     }
     want.spec = Some(spec);
     let dir = paths.installed_dir(name, &want);
+    if !dir.join(OK_MARK).exists() || replacement {
+        // what a build's header line says: which package, and why it is being built
+        let why = match old {
+            Some(o) if o.version != *v => format!("{} → {v}", o.version),
+            Some(_) => format!("{v} (reinstall)"),
+            None => format!("{v} (new)"),
+        };
+        install(pkg, &mut want, &dir, &format!("{name} {why}"))?;
+    }
+    Ok(Prepared { want, dir, replacement, held })
+}
+
+/// Link one prepared package and lock it; return the command names it links.
+/// The lock entry only changes once the new version is in place,
+/// so a failed update leaves the old version installed and linked.
+fn commit_one(paths: &Paths, name: &str, pkg: &Pkg, prep: Prepared, lock: &mut BTreeMap<String, Lock>, out: &mut ui::Group) -> Res<Vec<String>> {
+    let Prepared { mut want, dir, replacement, held } = prep;
+    let old = lock.get(name);
+    let v = &want.version;
     let (change, changed) = match old.map(|o| o.version.as_str()) {
         None => (ui::Change::New(v), true),
         Some(o) if o != v => (ui::Change::Up(o, v), true),
@@ -1000,13 +1230,7 @@ fn sync_one(paths: &Paths, name: &str, pkg: &Pkg, lock: &mut BTreeMap<String, Lo
         Some(_) if held => (ui::Change::Held(v), true),
         Some(_) => (ui::Change::Same(v), false),
     };
-    // Printed before the download, so a slow one shows what it is waiting on.
     out.line(ui::pkg_line(name, out.width, change), changed);
-    // a Flathub app lives in flatpak's installation, so it's re-pinned every sync (a hand
-    // `flatpak update` or uninstall is undone)
-    if !dir.join(OK_MARK).exists() || replacement {
-        install(pkg, &mut want, &dir)?;
-    }
     let bins = bins(name, pkg, &dir)?;
     let previous_dir = old.map(|o| paths.installed_dir(name, o));
     let destination = pkg.dest.as_deref().map(expand_dest).transpose()?;
@@ -1020,6 +1244,7 @@ fn sync_one(paths: &Paths, name: &str, pkg: &Pkg, lock: &mut BTreeMap<String, Lo
         _ => None,
     };
     want.dest = destination.map(|d| d.display().to_string());
+    want.source = Some(pkg.kind().0.to_string());
     let previous = lock.insert(name.to_string(), want);
     if let Err(e) = save_lock(paths, lock) {
         match previous {
@@ -1055,19 +1280,130 @@ fn sync_one(paths: &Paths, name: &str, pkg: &Pkg, lock: &mut BTreeMap<String, Lo
     Ok(bins.into_iter().map(|(b, _)| b).collect())
 }
 
+/// A lock entry's version and artifact name a store dir safely (both become a path part).
+fn lock_entry_ok(entry: &Lock) -> bool {
+    let artifact_ok = entry.artifact.as_deref().is_none_or(|a| {
+        a.strip_prefix(".artifact-").is_some_and(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+    });
+    artifact_ok && valid_version(&entry.version)
+}
+
 fn valid_version(v: &str) -> bool {
     !matches!(v, "" | "." | "..") && v.len() <= 100 && !v.contains(char::is_whitespace)
 }
 
 fn install_spec(pkg: &Pkg) -> Res<String> {
     let inputs = serde_json::to_string(&(&pkg.src, &pkg.asset, &pkg.version, &pkg.url, &pkg.hash, &pkg.build, &pkg.libs)).map_err(|e| e.to_string())?;
-    sha256(&inputs)
+    // `verify` and `ref` join only when set, so existing specs stay the same; adding verify
+    // re-downloads (and so checks) what is installed
+    let mut extra = String::new();
+    if let Some(v) = &pkg.verify {
+        extra += &format!("\nverify={v}");
+    }
+    if let Some(r) = &pkg.r#ref {
+        extra += &format!("\nref={r}");
+    }
+    sha256(&format!("{inputs}{extra}"))
+}
+
+/// A git branch, tag or commit name safe in a URL path or query: no leading `-` or `/`, no
+/// `..`, no `//`, nothing outside letters, digits and `. _ / -`.
+fn git_ref_ok(r: &str) -> bool {
+    !r.is_empty()
+        && r.len() <= 200
+        && !r.starts_with(['-', '/', '.'])
+        && !r.ends_with(['/', '.'])
+        && !r.contains("..")
+        && !r.contains("//")
+        && r.chars().all(|c| c.is_ascii_alphanumeric() || "._/-".contains(c))
+}
+
+/// `ref`'s current commit on the forge and that commit's source tarball.
+fn ref_commit(kind: &str, repo: &str, r: &str) -> Res<(String, String)> {
+    let hex = |s: &str| s.len() >= 12 && s.chars().all(|c| c.is_ascii_hexdigit());
+    let (sha, url) = match kind {
+        "github" => {
+            let c = json(&format!("https://api.github.com/repos/{repo}/commits/{r}"))?;
+            let sha = text(&c["sha"], "commit sha")?;
+            let url = format!("https://github.com/{repo}/archive/{sha}.tar.gz");
+            (sha, url)
+        }
+        "gitlab" => {
+            let project = repo.replace('/', "%2F");
+            let c = json(&format!("https://gitlab.com/api/v4/projects/{project}/repository/commits/{}", r.replace('/', "%2F")))?;
+            let sha = text(&c["id"], "commit id")?;
+            let url = format!("https://gitlab.com/api/v4/projects/{project}/repository/archive.tar.gz?sha={sha}");
+            (sha, url)
+        }
+        "codeberg" | "forgejo" => {
+            let (host, repo) = match kind {
+                "codeberg" => ("codeberg.org", repo),
+                _ => repo.split_once('/').ok_or("forgejo needs HOST/OWNER/REPO")?,
+            };
+            let list = json(&format!("https://{host}/api/v1/repos/{repo}/commits?sha={r}&limit=1&stat=false&verification=false&files=false"))?;
+            let sha = text(&list[0]["sha"], "commit sha")?;
+            let url = format!("https://{host}/{repo}/archive/{sha}.tar.gz");
+            (sha, url)
+        }
+        _ => return Err(format!("{kind} has no git refs")),
+    };
+    if !hex(&sha) {
+        return Err(format!("{repo}: {r} resolved to {sha:?}, not a commit"));
+    }
+    Ok((sha, url))
+}
+
+/// `verify:` values: `attestation` (github and appimage), `attestation:OWNER/REPO` (feed),
+/// `minisign:KEY` (any download source). Not with `build`: that downloads the source tarball.
+fn verify_spec_ok(section: &str, v: &str, build: bool) -> Result<(), String> {
+    if build {
+        return Err("verify checks a release asset; it doesn't go with build".into());
+    }
+    let repo_ok = |r: &str| r.split('/').count() == 2 && r.split('/').all(|x| !x.is_empty() && !x.starts_with('-') && x.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c)));
+    match v.split_once(':') {
+        None if v == "attestation" && ["github", "appimage"].contains(&section) => Ok(()),
+        None if v == "attestation" => Err(format!("a {section} entry names the repo: verify: attestation:OWNER/REPO (feed only; attestations are GitHub's)")),
+        Some(("attestation", r)) if section == "feed" && repo_ok(r) => Ok(()),
+        Some(("attestation", _)) if section == "feed" => Err("verify: attestation:OWNER/REPO".into()),
+        Some(("attestation", _)) => Err("attestation:OWNER/REPO is for feed entries; github and appimage use verify: attestation".into()),
+        Some(("minisign", k)) if (40..=120).contains(&k.len()) && k.chars().all(|c| c.is_ascii_alphanumeric() || "+/=".contains(c)) => Ok(()),
+        Some(("minisign", _)) => Err("verify: minisign:KEY takes the base64 public key (the line after the comment in its .pub file)".into()),
+        _ => Err("verify is attestation, attestation:OWNER/REPO (feed) or minisign:PUBLIC_KEY".into()),
+    }
+}
+
+/// Check `file` (downloaded from `url`) against the package's `verify:`; nothing without one.
+fn verify_signature(p: &Pkg, url: &str, file: &Path) -> Res<()> {
+    let Some(v) = &p.verify else { return Ok(()) };
+    let fail = |what: &str, e: String| format!("{what} check failed: {e}");
+    match v.split_once(':') {
+        Some(("minisign", key)) => {
+            let sig = file.with_extension("dl-minisig");
+            let got = run(Command::new("curl").args(["-q", "-fsSLg", "--proto", "=https", "--proto-redir", "=https", "-A", "grabbit", "-o"]).arg(&sig).arg("--url").arg(match url.split_once('?') {
+                Some((path, query)) => format!("{path}.minisig?{query}"),
+                None => format!("{url}.minisig"),
+            }));
+            let r = got.and_then(|_| run(Command::new("minisign").args(["-V", "-q", "-P", key, "-m"]).arg(file).arg("-x").arg(&sig)));
+            let _ = fs::remove_file(&sig);
+            r.map(drop).map_err(|e| fail("minisign", e))
+        }
+        _ => {
+            let repo = match (v.split_once(':'), p.kind()) {
+                (Some((_, r)), _) => r,
+                (None, (_, r)) => r,
+            };
+            run(Command::new("gh").args(["attestation", "verify"]).arg(file).args(["--repo", repo])).map(drop).map_err(|e| fail("attestation", e))
+        }
+    }
 }
 
 /// Install-input changes detectable from the version or URL, even without a spec hash.
 fn legacy_inputs_changed(pkg: &Pkg, old: &Lock) -> Res<bool> {
     if old.spec.is_some() {
         return Ok(false);
+    }
+    if pkg.verify.is_some() || pkg.r#ref.is_some() {
+        return Ok(true); // can't tell whether the install was checked: download it again
     }
     let libs = libs_hash(pkg)?.is_some_and(|h| !old.version.starts_with(&h));
     let flathub = matches!(pkg.kind(), ("flathub", id) if old.url.as_deref() != Some(id));
@@ -1114,11 +1450,11 @@ fn check(pkgs: &BTreeMap<String, Pkg>, lock: &BTreeMap<String, Lock>, notify: bo
 
 /// Ask upstream for its newest version.
 fn resolve(p: &Pkg) -> Res<Lock> {
-    let lock = |version, url, hash| Ok(Lock { version, spec: None, artifact: None, url, hash, pins: None, dest: None });
+    let lock = |version, url, hash| Ok(Lock { version, spec: None, artifact: None, url, hash, pins: None, dest: None, source: None });
     if let (Some(libs), Some(h)) = (&p.libs, libs_hash(p)?) {
         let pins = resolve_libs(libs)?;
         let version = format!("{h}-{}", &sha256(&pins.join("\n"))?[..8]);
-        return Ok(Lock { version, spec: None, artifact: None, url: None, hash: None, pins: Some(pins), dest: None });
+        return Ok(Lock { version, spec: None, artifact: None, url: None, hash: None, pins: Some(pins), dest: None, source: None });
     }
     let prefix = match &p.hold {
         Some(Hold::Prefix(x)) => Some(x.as_str()),
@@ -1130,6 +1466,17 @@ fn resolve(p: &Pkg) -> Res<Lock> {
     };
     match p.kind() {
         // appimage: a GitHub release's AppImage
+        (kind, repo) if FORGES.contains(&kind) && p.r#ref.is_some() => {
+            let r = p.r#ref.as_deref().unwrap_or_default();
+            let (sha, url) = ref_commit(kind, repo, r)?;
+            // a commit given as the ref is its own version; a branch or tag shows its name too
+            let is_sha = r.len() >= 7 && r.chars().all(|c| c.is_ascii_hexdigit()) && sha.starts_with(r);
+            let version = match is_sha {
+                true => sha[..12].to_string(),
+                false => format!("{}-{}", r.replace('/', "-"), &sha[..7]),
+            };
+            lock(version, Some(url), None)
+        }
         (kind, repo) if FORGES.contains(&kind) || kind == "appimage" => {
             let rel = release(kind, repo, prefix)?;
             let tag = text(&rel["tag_name"], "release tag")?;
@@ -1148,7 +1495,7 @@ fn resolve(p: &Pkg) -> Res<Lock> {
             };
             let asset = asset.ok_or(format!("{tag} has no linux {} asset; set `asset`", env::consts::ARCH))?;
             let url = text(&asset["browser_download_url"], "asset url")?;
-            lock(tag, Some(url), asset["digest"].as_str().map(String::from))
+            lock(tag, Some(url), asset_hash(assets, asset)?)
         }
         // flathub: the remote's current commit; the version shown is the app's own plus the commit
         ("flathub", id) => {
@@ -1162,10 +1509,7 @@ fn resolve(p: &Pkg) -> Res<Lock> {
             };
             lock(version, Some(id.to_string()), Some(commit))
         }
-        ("npm", name) if prefix.is_some() => {
-            let v = json(&format!("https://registry.npmjs.org/{name}"))?;
-            lock(pick(v["versions"].as_object().map(|m| m.keys().cloned().collect()).unwrap_or_default(), "npm")?, None, None)
-        }
+        ("npm", name) if prefix.is_some() => lock(pick(npm_versions(name)?, "npm")?, None, None),
         ("npm", name) => {
             let v = json(&format!("https://registry.npmjs.org/{name}/latest"))?;
             lock(text(&v["version"], "npm version")?, None, None)
@@ -1173,19 +1517,14 @@ fn resolve(p: &Pkg) -> Res<Lock> {
         ("pypi", name) => {
             let v = json(&format!("https://pypi.org/pypi/{name}/json"))?;
             match prefix {
-                // a version with files, not all of them yanked
-                Some(_) => {
-                    let ok = |f: &Value| f.as_array().is_some_and(|f| f.iter().any(|x| x["yanked"] != true));
-                    lock(pick(v["releases"].as_object().map(|m| m.iter().filter(|(_, f)| ok(f)).map(|(k, _)| k.clone()).collect()).unwrap_or_default(), "pypi")?, None, None)
-                }
+                Some(_) => lock(pick(pypi_versions(&v), "pypi")?, None, None),
                 None => lock(text(&v["info"]["version"], "pypi version")?, None, None),
             }
         }
         ("cargo", name) => {
             let v = json(&format!("https://crates.io/api/v1/crates/{name}"))?;
             if prefix.is_some() {
-                let all = v["versions"].as_array().into_iter().flatten().filter(|x| x["yanked"] != true).filter_map(|x| x["num"].as_str().map(String::from)).collect();
-                return lock(pick(all, "crate")?, None, None);
+                return lock(pick(cargo_versions(&v), "crate")?, None, None);
             }
             let c = &v["crate"];
             let version = text(&c["max_stable_version"], "crate version").or_else(|_| text(&c["max_version"], "crate version"))?;
@@ -1195,36 +1534,13 @@ fn resolve(p: &Pkg) -> Res<Lock> {
         // the module that holds the package: the longest prefix of its path the go tool finds,
         // through your GOPROXY / GOPRIVATE like the install
         ("go", path) => {
-            let gocache = Paths::new()?.store.join(".go");
-            let mut module = path;
-            let query = |args: &[&str]| -> Res<Option<Value>> {
-                let out = go_cmd(&gocache)?.args(["list", "-m", "-json"]).args(args).stdin(Stdio::null()).output().map_err(|e| format!("go: {e}"))?;
-                let err = String::from_utf8_lossy(&out.stderr);
-                match out.status.success() && err.trim().is_empty() {
-                    true => serde_json::from_slice(&out.stdout).map(Some).map_err(|e| format!("go list: {e}")),
-                    // not a module: try the parent path; anything else (network) is an error
-                    false if err.contains("no matching versions") || err.contains("not found") => Ok(None),
-                    false => Err(err.trim().to_string()),
-                }
-            };
-            let latest = loop {
-                if let Some(v) = query(&[&format!("{module}@latest")])? {
-                    break v;
-                }
-                module = module.rsplit_once('/').map(|(m, _)| m).filter(|m| m.contains('/')).ok_or(format!("no Go module holds {path}"))?;
-            };
+            let (module, latest) = go_module(path)?;
             match prefix {
-                Some(_) => {
-                    let v = query(&["-versions", module])?.unwrap_or_default();
-                    lock(pick(v["Versions"].as_array().into_iter().flatten().filter_map(|x| x.as_str().map(String::from)).collect(), "go")?, None, None)
-                }
+                Some(_) => lock(pick(go_versions(module)?, "go")?, None, None),
                 None => lock(text(&latest["Version"], "go version")?, None, None),
             }
         }
-        ("gem", name) if prefix.is_some() => {
-            let v = json(&format!("https://rubygems.org/api/v1/versions/{name}.json"))?;
-            lock(pick(v.as_array().into_iter().flatten().filter_map(|x| x["number"].as_str().map(String::from)).collect(), "gem")?, None, None)
-        }
+        ("gem", name) if prefix.is_some() => lock(pick(gem_versions(name)?, "gem")?, None, None),
         ("gem", name) => {
             let v = json(&format!("https://rubygems.org/api/v1/gems/{name}.json"))?;
             lock(text(&v["version"], "gem version")?, None, None)
@@ -1244,7 +1560,7 @@ fn resolve(p: &Pkg) -> Res<Lock> {
             if let Some(want) = &p.asset {
                 let assets = doc.as_ref().and_then(|d| d["assets"].as_array()).ok_or(format!("{url} has no assets list for `asset`"))?;
                 let a = assets.iter().find(|a| a["name"].as_str().is_some_and(|n| n.ends_with(want.as_str()))).ok_or(format!("{version} has no asset ending in {want}"))?;
-                return lock(version, Some(text(&a["browser_download_url"], "asset url")?), a["digest"].as_str().map(String::from));
+                return lock(version, Some(text(&a["browser_download_url"], "asset url")?), asset_hash(assets, a)?);
             }
             let url = match p.url.as_deref().ok_or("feed source needs `url` or `asset`")? {
                 ptr if ptr.starts_with('/') => field(ptr)?,
@@ -1262,31 +1578,269 @@ fn resolve(p: &Pkg) -> Res<Lock> {
     }
 }
 
+fn npm_versions(name: &str) -> Res<Vec<String>> {
+    let v = json(&format!("https://registry.npmjs.org/{name}"))?;
+    Ok(v["versions"].as_object().map(|m| m.keys().cloned().collect()).unwrap_or_default())
+}
+
+/// The versions with files, not all of them yanked.
+fn pypi_versions(v: &Value) -> Vec<String> {
+    let ok = |f: &Value| f.as_array().is_some_and(|f| f.iter().any(|x| x["yanked"] != true));
+    v["releases"].as_object().map(|m| m.iter().filter(|(_, f)| ok(f)).map(|(k, _)| k.clone()).collect()).unwrap_or_default()
+}
+
+fn cargo_versions(v: &Value) -> Vec<String> {
+    v["versions"].as_array().into_iter().flatten().filter(|x| x["yanked"] != true).filter_map(|x| x["num"].as_str().map(String::from)).collect()
+}
+
+fn gem_versions(name: &str) -> Res<Vec<String>> {
+    let v = json(&format!("https://rubygems.org/api/v1/versions/{name}.json"))?;
+    Ok(v.as_array().into_iter().flatten().filter_map(|x| x["number"].as_str().map(String::from)).collect())
+}
+
+/// `go list -m -json ARGS` with grabbit's module cache; None when the go tool says there is no
+/// such module (so the caller can try the parent path), an error for anything else (network).
+fn go_query(args: &[&str]) -> Res<Option<Value>> {
+    let gocache = Paths::new()?.store.join(".go");
+    let out = go_cmd(&gocache)?.args(["list", "-m", "-json"]).args(args).stdin(Stdio::null()).output().map_err(|e| format!("go: {e}"))?;
+    let err = String::from_utf8_lossy(&out.stderr);
+    match out.status.success() && err.trim().is_empty() {
+        true => serde_json::from_slice(&out.stdout).map(Some).map_err(|e| format!("go list: {e}")),
+        false if err.contains("no matching versions") || err.contains("not found") => Ok(None),
+        false => Err(err.trim().to_string()),
+    }
+}
+
+/// The module that holds a package path (the longest prefix the go tool finds) and its latest.
+fn go_module(path: &str) -> Res<(&str, Value)> {
+    let mut module = path;
+    loop {
+        if let Some(v) = go_query(&[&format!("{module}@latest")])? {
+            return Ok((module, v));
+        }
+        module = module.rsplit_once('/').map(|(m, _)| m).filter(|m| m.contains('/')).ok_or(format!("no Go module holds {path}"))?;
+    }
+}
+
+fn go_versions(module: &str) -> Res<Vec<String>> {
+    let v = go_query(&["-versions", module])?.unwrap_or_default();
+    Ok(v["Versions"].as_array().into_iter().flatten().filter_map(|x| x.as_str().map(String::from)).collect())
+}
+
+/// Every upstream version `grabbit versions` lists, newest first: the same lists a hold prefix
+/// picks from (releases that are out, unyanked registry versions).
+fn versions(p: &Pkg) -> Res<Vec<String>> {
+    let mut all = match p.kind() {
+        _ if p.libs.is_some() => return Err("a libs entry is versioned by its list; pin versions inside it".into()),
+        // already newest first, by date: tags (rust-v1.2, GE-Proton10-3) needn't sort as versions
+        (kind, id) if FORGES.contains(&kind) || kind == "appimage" => {
+            let (list, pre) = releases(kind, id)?;
+            return Ok(release_tags(&list, pre));
+        }
+        ("npm", name) => npm_versions(name)?,
+        ("pypi", name) => pypi_versions(&json(&format!("https://pypi.org/pypi/{name}/json"))?),
+        ("cargo", name) => cargo_versions(&json(&format!("https://crates.io/api/v1/crates/{name}"))?),
+        ("go", path) => go_versions(go_module(path)?.0)?,
+        ("gem", name) => gem_versions(name)?,
+        ("flathub", _) => return Err("Flathub keeps only the current build; see `flatpak remote-info --log --user flathub ID`".into()),
+        ("feed", _) => return Err("a feed names only its current version".into()),
+        (kind, _) => return Err(format!("{kind} has no version list")),
+    };
+    all.sort_by_key(|v| std::cmp::Reverse(version_key(v)));
+    all.dedup();
+    Ok(all)
+}
+
+/// `grabbit versions SPEC`: a packages.yaml key, or SOURCE:ID (listed or not). Marks the
+/// locked version and, under a prefix hold, the versions the hold takes.
+fn print_versions(spec: &str, plain: &BTreeMap<String, Pkg>, envs: &BTreeMap<String, env_pkg::Env>, lock: &BTreeMap<String, Lock>, all: bool) -> Res<()> {
+    const SHOWN: usize = 20;
+    let adhoc;
+    let (key, pkg) = match plain.get_key_value(spec) {
+        Some((k, p)) => (Some(k.as_str()), p),
+        None => {
+            let (section, id) = spec.split_once(':').ok_or(format!("{spec} is neither a packages.yaml key nor SOURCE:NAME"))?;
+            if envs.contains_key(section) {
+                return Err(format!("environment packages come from the distro's repos; try grabbit env {section} plan {id}"));
+            }
+            if !SOURCES.contains(&section) {
+                return Err(format!("unknown source '{section}' [possible values: {}]", SOURCES.join(", ")));
+            }
+            let src = match section {
+                "feed" => id.to_string(),
+                _ => {
+                    source_id_ok(section, id)?;
+                    format!("{section}:{id}")
+                }
+            };
+            match plain.iter().find(|(_, p)| p.src == src) {
+                Some((k, p)) => (Some(k.as_str()), p),
+                None => {
+                    adhoc = Pkg { src, ..Default::default() };
+                    (None, &adhoc)
+                }
+            }
+        }
+    };
+    let mut list = versions(pkg)?;
+    let locked = key.and_then(|k| lock.get(k)).map(|l| l.version.as_str());
+    // registries: pre-releases (a version with letters, the rule hold prefixes use) only with
+    // --all or when locked; forge lists already leave out releases flagged as pre-releases
+    let registry = !FORGES.contains(&pkg.kind().0) && pkg.kind().0 != "appimage";
+    let mut hidden = 0;
+    if registry && !all {
+        let before = list.len();
+        list.retain(|v| Some(v.as_str()) == locked || !v.trim_start_matches('v').contains(|c: char| c.is_ascii_alphabetic()));
+        hidden = before - list.len();
+    }
+    if hidden > 0 {
+        eprintln!("{}", ui::dim(format!("{hidden} pre-releases left out (--all lists them)")));
+    }
+    if list.is_empty() {
+        println!("No published versions");
+        return Ok(());
+    }
+    let prefix = match &pkg.hold {
+        Some(Hold::Prefix(p)) => Some(p.as_str()),
+        _ => None,
+    };
+    let shown = if all { list.len() } else { list.len().min(SHOWN) };
+    for v in &list[..shown] {
+        let mut notes = Vec::new();
+        if Some(v.as_str()) == locked {
+            notes.push("locked");
+        }
+        if prefix.is_some_and(|p| hold_matches(p, v)) {
+            notes.push("in hold");
+        }
+        match notes.is_empty() {
+            true => println!("{v}"),
+            false => println!("{v}  {}", ui::dim(format!("({})", notes.join(", ")))),
+        }
+    }
+    if shown < list.len() {
+        eprintln!("{}", ui::dim(format!("… {} older (--all lists them)", list.len() - shown)));
+    }
+    if let Some(l) = locked.filter(|l| !list[..shown].iter().any(|v| v == l)) {
+        eprintln!("{}", ui::dim(format!("locked: {l}")));
+    }
+    Ok(())
+}
+
+/// The hash the release vouches for: the forge's own `digest` (GitHub), else the asset's line in
+/// a checksum file published beside it (`checksums.txt`, `SHA256SUMS`, `<asset>.sha256`). None
+/// when there's neither, and the first download gets pinned as it is.
+fn asset_hash(assets: &[Value], asset: &Value) -> Res<Option<String>> {
+    if let Some(d) = asset["digest"].as_str() {
+        return Ok(Some(d.to_string()));
+    }
+    let Some(name) = asset["name"].as_str() else { return Ok(None) };
+    for sums in assets.iter().filter(|a| a["name"].as_str().is_some_and(|n| is_checksum_file(n, name))) {
+        // unreachable or odd: as if there were none (the download then pins its own hash)
+        let Some(url) = sums["browser_download_url"].as_str().filter(|u| download_url_ok(u)) else { continue };
+        let Ok(body) = run(Command::new("curl").args(["-q", "-fsSLg", "--max-time", "60", "--proto", "=https", "--proto-redir", "=https", "-A", "grabbit", "--url", url])) else { continue };
+        if let Some(h) = checksum_for(&body, name) {
+            return Ok(Some(h));
+        }
+    }
+    Ok(None)
+}
+
+/// `file` is a checksum list (or `asset`'s own checksum file), not a signature or another asset's.
+fn is_checksum_file(file: &str, asset: &str) -> bool {
+    let f = file.to_lowercase();
+    if let Some(ext) = file.strip_prefix(asset) {
+        return [".sha256", ".sha256sum", ".sha512", ".sha512sum"].contains(&ext.to_lowercase().as_str());
+    }
+    let list = f.contains("checksum") || f.contains("sha256sum") || f.contains("sha512sum");
+    let ext_ok = f.ends_with(".txt") || f.ends_with(".sha256") || f.ends_with(".sha512") || !f.contains('.');
+    list && ext_ok && f.len() <= 100
+}
+
+/// `asset`'s hash from a checksum list: `HEX  name`, `HEX *name`, BSD `SHA256 (name) = HEX`,
+/// or a lone `HEX` (a single-asset file).
+fn checksum_for(body: &str, asset: &str) -> Option<String> {
+    let tag = |hex: &str| {
+        let algo = match hex.len() {
+            64 => "sha256",
+            128 => "sha512",
+            _ => return None,
+        };
+        hex.chars().all(|c| c.is_ascii_hexdigit()).then(|| format!("{algo}:{}", hex.to_lowercase()))
+    };
+    let lines: Vec<&str> = body.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    let mut by_base = Vec::new();
+    for l in &lines {
+        if let Some((head, hex)) = l.split_once(") = ") {
+            if head.split_once(" (").is_some_and(|(_, n)| n.trim_start_matches("./") == asset) {
+                return tag(hex.trim());
+            }
+            continue;
+        }
+        let mut parts = l.split_whitespace();
+        let (Some(hex), Some(file)) = (parts.next(), parts.next()) else { continue };
+        let file = file.trim_start_matches('*').trim_start_matches("./");
+        if file == asset {
+            return tag(hex);
+        }
+        if file.rsplit('/').next() == Some(asset) {
+            by_base.push(hex);
+        }
+    }
+    // only under a directory (dist/x.tgz): fine when one line has it, ambiguous when several do
+    match by_base.as_slice() {
+        [hex] => return tag(hex),
+        [_, _, ..] => return None,
+        [] => {}
+    }
+    match lines.as_slice() {
+        [only] if !only.contains(char::is_whitespace) => tag(only),
+        _ => None,
+    }
+}
+
 /// A forge release in GitHub's shape (`tag_name`, `assets[].name`, `.browser_download_url`,
 /// `.digest`, plus `tarball_url`): the latest, or with a hold prefix the newest it takes.
 fn release(kind: &str, id: &str, prefix: Option<&str>) -> Res<Value> {
-    let newest = |list: Vec<Value>, pre: &str| -> Res<Value> {
+    let newest = |(list, pre): (Vec<Value>, &str)| -> Res<Value> {
         let x = prefix.unwrap_or_default();
-        let tags: Vec<String> = list.iter().filter(|r| r[pre] != true && r["draft"] != true).filter_map(|r| r["tag_name"].as_str().map(String::from)).collect();
+        let tags = release_tags(&list, pre);
         let tag = newest_held(x, tags.iter().map(String::as_str)).ok_or(format!("no release of {id} matches hold \"{x}\""))?;
         Ok(list.into_iter().find(|r| r["tag_name"] == tag).unwrap_or_default())
     };
+    match (kind, prefix) {
+        ("github" | "appimage", None) => json(&format!("https://api.github.com/repos/{id}/releases/latest")),
+        ("codeberg" | "forgejo", None) => {
+            let (host, repo) = forgejo_host(kind, id)?;
+            json(&format!("https://{host}/api/v1/repos/{repo}/releases/latest"))
+        }
+        ("gitlab", None) => releases(kind, id)?.0.into_iter().find(|r| r["upcoming"] != true).ok_or(format!("{id} has no releases")),
+        _ => newest(releases(kind, id)?),
+    }
+}
+
+/// The tags of the published releases in `list` (no drafts, nothing flagged `pre`).
+fn release_tags(list: &[Value], pre: &str) -> Vec<String> {
+    list.iter().filter(|r| r[pre] != true && r["draft"] != true).filter_map(|r| r["tag_name"].as_str().map(String::from)).collect()
+}
+
+fn forgejo_host<'a>(kind: &str, id: &'a str) -> Res<(&'a str, &'a str)> {
+    match kind {
+        "codeberg" => Ok(("codeberg.org", id)),
+        _ => id.split_once('/').ok_or("forgejo needs HOST/OWNER/REPO".into()),
+    }
+}
+
+/// A forge's recent releases, newest first, in GitHub's shape, and the field that flags a
+/// release as not out yet (`prerelease`, GitLab's `upcoming`).
+fn releases(kind: &str, id: &str) -> Res<(Vec<Value>, &'static str)> {
     let array = |v: Res<Value>| v?.as_array().cloned().ok_or(format!("{id}: the releases list is not a list"));
     match kind {
-        "github" | "appimage" => match prefix {
-            None => json(&format!("https://api.github.com/repos/{id}/releases/latest")),
-            // zq: one page of 100; a prefix older than the last 100 releases is not found
-            Some(_) => newest(array(json(&format!("https://api.github.com/repos/{id}/releases?per_page=100")))?, "prerelease"),
-        },
+        // zq: one page of 100; a prefix older than the last 100 releases is not found
+        "github" | "appimage" => Ok((array(json(&format!("https://api.github.com/repos/{id}/releases?per_page=100")))?, "prerelease")),
         "codeberg" | "forgejo" => {
-            let (host, repo) = match kind {
-                "codeberg" => ("codeberg.org", id),
-                _ => id.split_once('/').ok_or("forgejo needs HOST/OWNER/REPO")?,
-            };
-            match prefix {
-                None => json(&format!("https://{host}/api/v1/repos/{repo}/releases/latest")),
-                Some(_) => newest(array(json(&format!("https://{host}/api/v1/repos/{repo}/releases?limit=50")))?, "prerelease"),
-            }
+            let (host, repo) = forgejo_host(kind, id)?;
+            Ok((array(json(&format!("https://{host}/api/v1/repos/{repo}/releases?limit=50")))?, "prerelease"))
         }
         "gitlab" => {
             let (host, project) = ("gitlab.com", id);
@@ -1303,10 +1857,7 @@ fn release(kind: &str, id: &str, prefix: Option<&str>) -> Res<Value> {
                     serde_json::json!({ "tag_name": r["tag_name"], "assets": assets, "tarball_url": tarball, "upcoming": r["upcoming_release"] })
                 })
                 .collect();
-            match prefix {
-                None => list.into_iter().find(|r| r["upcoming"] != true).ok_or(format!("{id} has no releases")),
-                Some(_) => newest(list, "upcoming"),
-            }
+            Ok((list, "upcoming"))
         }
         _ => Err(format!("{kind} has no releases")),
     }
@@ -1336,7 +1887,10 @@ fn sha256(s: &str) -> Res<String> {
 
 /// Let pip resolve the whole list together (a dry run in a throwaway venv); return name==version for each.
 fn resolve_libs(libs: &[String]) -> Res<Vec<String>> {
-    let tmp = env::temp_dir().join(format!("grabbit-resolve-{}", std::process::id()));
+    // one per call: sync resolves several libs entries at once
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = env::temp_dir().join(format!("grabbit-resolve-{}-{n}", std::process::id()));
     let _ = fs::remove_dir_all(&tmp);
     let result = (|| {
         run(Command::new(PYTHON).args(["-m", "venv", "--without-scm-ignore-files"]).arg(&tmp))?;
@@ -1370,7 +1924,7 @@ const OTHER_OS: &[&str] = &[
 const ARCHIVES: &[&str] = &[".tar.gz", ".tgz", ".tar.xz", ".tar.zst", ".tar.bz2", ".zip"];
 const SKIP_EXT: &[&str] = &[
     ".sha256", ".sha512", ".sig", ".sigstore", ".asc", ".pem", ".sbom", ".json", ".yml", ".yaml", ".txt", ".deb",
-    ".rpm", ".apk", ".whl", ".msi", ".exe", ".dmg", ".pkg", ".zst", ".gz", ".xz", ".bz2",
+    ".rpm", ".apk", ".whl", ".msi", ".exe", ".dmg", ".pkg", ".zst", ".gz", ".xz", ".bz2", ".7z",
 ];
 const NOISE: &[&str] = &["linux", "unknown", "gnu", "musl", "static", "pc", "tar", "tgz", "zip", "gz", "xz", "zst", "bz2"];
 
@@ -1383,7 +1937,33 @@ fn pick_asset<'a>(assets: &'a [Value], repo: &str) -> Option<&'a Value> {
         _ => &[],
     };
     let musl_system = fs::read_dir("/lib").into_iter().flatten().flatten().any(|e| e.file_name().to_string_lossy().starts_with("ld-musl-"));
+    pick_asset_for(assets, repo, mine, musl_system)
+}
+
+/// x86-64 microarchitecture level (`amd64-v3`, `x64_v3`, `amd64v3`): 2..=4, else 0 (plain build).
+fn microarch_level(toks: &[&str], mine: &[&str]) -> u8 {
+    let level = |t: &str| t.strip_prefix('v').and_then(|n| n.parse().ok()).filter(|n| (2..=4).contains(n));
+    if mine != ARCHES[0] {
+        return 0;
+    }
+    toks.iter()
+        .enumerate()
+        .find_map(|(i, t)| {
+            let fused = mine.iter().find_map(|a| t.strip_prefix(a)).and_then(level);
+            // amd64-v3, but not amd64-v2.3.0 (a version)
+            let version_next = toks.get(i + 1).is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit()));
+            let after = (i > 0 && mine.contains(&toks[i - 1]) && !version_next).then(|| level(t)).flatten();
+            fused.or(after)
+        })
+        .unwrap_or(0)
+}
+
+fn pick_asset_for<'a>(assets: &'a [Value], repo: &str, mine: &[&str], musl_system: bool) -> Option<&'a Value> {
     let is_version = |t: &str| t.trim_start_matches('v').starts_with(|c: char| c.is_ascii_digit());
+    let tar_ext = |n: &str| ARCHIVES.iter().filter(|e| **e != ".zip").find(|e| n.ends_with(**e)).map(|e| n.len() - e.len());
+    let names: Vec<String> = assets.iter().filter_map(|a| Some(a["name"].as_str()?.to_lowercase())).collect();
+    // a zip next to a tarball of the same build: take the tarball (zips often drop the executable bit)
+    let tar_stems: HashSet<&str> = names.iter().filter_map(|n| Some(&n[..tar_ext(n)?])).collect();
     assets
         .iter()
         .filter_map(|a| {
@@ -1391,17 +1971,29 @@ fn pick_asset<'a>(assets: &'a [Value], repo: &str) -> Option<&'a Value> {
             if !ARCHIVES.iter().any(|e| name.ends_with(e)) && SKIP_EXT.iter().any(|e| name.ends_with(e)) {
                 return None;
             }
+            if name.strip_suffix(".zip").is_some_and(|stem| tar_stems.contains(stem)) {
+                return None;
+            }
             let norm = name.replace("x86_64", "x64").replace("x86-64", "x64");
             let toks: Vec<&str> = norm.split(['-', '_', '.']).filter(|t| !t.is_empty()).collect();
             let has = |set: &[&str]| toks.iter().any(|t| set.contains(t));
             let musl = toks.contains(&"musl");
+            let glibc = has(&["gnu", "glibc"]);
             let foreign_arch = ARCHES.iter().any(|set| *set != mine && has(set));
-            if !toks.contains(&"linux") || has(OTHER_OS) || foreign_arch || (musl_system && !musl) {
+            if !toks.contains(&"linux") || has(OTHER_OS) || foreign_arch || (musl_system && glibc) {
                 return None;
             }
-            let unexplained = toks.iter().filter(|t| !NOISE.contains(t) && !mine.contains(t) && **t != repo && !is_version(t)).count();
-            // glibc system: prefer glibc builds (musl ones may be dynamically linked to musl)
-            Some(((unexplained, !has(mine), musl != musl_system, name.len()), a))
+            let level = microarch_level(&toks, mine);
+            let named_arch = has(mine) || level > 0;
+            let unexplained = toks
+                .iter()
+                .filter(|t| !NOISE.contains(t) && !mine.contains(t) && **t != repo && !is_version(t))
+                .filter(|t| level == 0 || microarch_level(&[**t], mine) == 0)
+                .count();
+            // musl system: a musl build first, an unlabelled one only when there is none.
+            // glibc system: prefer glibc builds (musl ones may be dynamically linked to musl).
+            // A plain build beats a microarch level (v3 needs AVX2); among levels the lowest wins.
+            Some(((musl_system && !musl, unexplained, level, !named_arch, musl != musl_system, name.len()), a))
         })
         .min_by_key(|(score, _)| *score)
         .map(|(_, a)| a)
@@ -1540,7 +2132,8 @@ fn executables(dir: &Path, out: &mut Vec<PathBuf>) {
 
 /// Install one locked package into `dir`. Fills in `lock.hash` on first download.
 /// (A flathub lock's `url` is the app id and `hash` its commit.)
-fn install(p: &Pkg, lock: &mut Lock, dir: &Path) -> Res<()> {
+/// `label` ("name old → new") heads the output of the installs that compile (`build`, cargo).
+fn install(p: &Pkg, lock: &mut Lock, dir: &Path, label: &str) -> Res<()> {
     if p.kind().0 != "flathub" {
         let _ = fs::remove_dir_all(dir);
     }
@@ -1578,7 +2171,9 @@ fn install(p: &Pkg, lock: &mut Lock, dir: &Path) -> Res<()> {
             fs::write(&f, body).and_then(|_| fs::set_permissions(&f, fs::Permissions::from_mode(0o755))).map_err(|e| e.to_string())?;
         }
         ("cargo", name) => {
-            run(Command::new("cargo").args(["install", "--locked", "--quiet", "--version", &v, "--root"]).arg(dir).arg(name))?;
+            let mut c = Command::new("cargo");
+            c.args(["install", "--locked", "--version", &v, "--root"]).arg(dir).arg(name);
+            build_logged(c, label, &format!("cargo install {name}"), &build_log(dir)?)?;
         }
         ("go", path) => {
             let cache = dir.parent().and_then(Path::parent).ok_or("store dir has no parent")?.join(".go");
@@ -1608,23 +2203,29 @@ fn install(p: &Pkg, lock: &mut Lock, dir: &Path) -> Res<()> {
         }
         _ => {
             let url = lock.url.clone().ok_or("lock entry has no url")?;
-            let authority = url.strip_prefix("https://").and_then(|u| u.split(['/', '?', '#']).next()).unwrap_or_default();
-            if authority.is_empty() || authority.contains('@') || url.contains(['\\', '\r', '\n', '\t', ' ']) {
+            if !download_url_ok(&url) {
                 return Err("download URL must be HTTPS with a host and no embedded credentials".into());
             }
             let path = url.split(['?', '#']).next().unwrap_or(&url);
             let file_name = path.rsplit('/').next().filter(|s| !matches!(*s, "" | "." | "..")).unwrap_or("download");
             let parent = dir.parent().unwrap();
             let file = parent.join(format!(".dl-{file_name}"));
-            run(Command::new("curl").args(["-q", "-fLg", "--proto", "=https", "--proto-redir", "=https", "--progress-bar", "-A", "grabbit", "-o"]).arg(&file).arg("--url").arg(&url))?;
+            let progress = match QUIET_DOWNLOADS.load(std::sync::atomic::Ordering::Relaxed) {
+                true => "-sS",
+                false => "--progress-bar",
+            };
+            run(Command::new("curl").args(["-q", "-fLg", "--proto", "=https", "--proto-redir", "=https", progress, "-A", "grabbit", "-o"]).arg(&file).arg("--url").arg(&url))?;
             let got = verify(&file, lock.hash.as_deref())?;
+            verify_signature(p, &url, &file).inspect_err(|_| { let _ = fs::remove_file(&file); })?;
             lock.hash.get_or_insert(got);
             match &p.build {
                 Some(build) => {
                     let src = parent.join(".src");
                     let _ = fs::remove_dir_all(&src);
                     extract(&file, &src, file_name, true)?;
-                    run(Command::new("sh").args(["-c", build]).current_dir(&src).env("OUT", dir))?;
+                    let mut c = Command::new("sh");
+                    c.args(["-c", build]).current_dir(&src).env("OUT", dir);
+                    build_logged(c, label, &format!("{} build: {build}", p.src), &build_log(dir)?)?;
                     let _ = fs::remove_dir_all(&src);
                 }
                 None => extract(&file, dir, file_name, false)?,
@@ -1633,6 +2234,91 @@ fn install(p: &Pkg, lock: &mut Lock, dir: &Path) -> Res<()> {
         }
     }
     fs::write(dir.join(OK_MARK), "").map_err(|e| e.to_string())
+}
+
+/// `<store>/.logs/build-NAME.log` for the install into `<store>/NAME/VERSION` (prune skips dot dirs).
+fn build_log(dir: &Path) -> Res<PathBuf> {
+    let pkg = dir.parent().ok_or("store dir has no parent")?;
+    let store = pkg.parent().ok_or("store dir has no parent")?;
+    let name = pkg.file_name().ok_or("store dir has no name")?.to_string_lossy();
+    let logs = store.join(".logs");
+    fs::create_dir_all(&logs).map_err(|e| format!("{}: {e}", logs.display()))?;
+    Ok(logs.join(format!("build-{name}.log")))
+}
+
+/// Builds running now: the in-place line shows only while one is, so parallel builds don't fight.
+static ACTIVE_BUILDS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Run a compile with its output in `log`. The terminal gets a header naming the package and
+/// the command, one in-place line with the latest output (a terminal, the only build running),
+/// the time it took, and on failure the log's last lines.
+fn build_logged(mut cmd: Command, label: &str, what: &str, log: &Path) -> Res<()> {
+    use std::io::{BufRead, IsTerminal};
+    use std::sync::atomic::Ordering;
+    let es = |e: std::io::Error| e.to_string();
+    // one line: a multi-line build command collapses, a long one is cut
+    let what = what.split_whitespace().collect::<Vec<_>>().join(" ");
+    let what = match what.char_indices().nth(100) {
+        Some((i, _)) => format!("{}…", &what[..i]),
+        None => what,
+    };
+    // clear another build's in-place line first, so the header gets a line of its own
+    let clear = if std::io::stderr().is_terminal() { "\r\x1b[2K" } else { "" };
+    eprintln!("{clear}{} {}", ui::step(format!("building {label}")), ui::dim(what));
+    let start = std::time::Instant::now();
+    let (r, w) = std::io::pipe().map_err(es)?;
+    let mut child = cmd.stdin(Stdio::null()).stdout(w.try_clone().map_err(es)?).stderr(w).spawn().map_err(|e| format!("{}: {e}", cmd.get_program().to_string_lossy()))?;
+    drop(cmd); // closes our copies of the write end, so the read below sees EOF
+    ACTIVE_BUILDS.fetch_add(1, Ordering::Relaxed);
+    let name = label.split(' ').next().unwrap_or(label);
+    let live = std::io::stderr().is_terminal();
+    let room = ui::width().saturating_sub(name.chars().count() + 6).max(20);
+    let mut lf = fs::File::create(log).map_err(|e| format!("{}: {e}", log.display()));
+    let mut tail: std::collections::VecDeque<String> = Default::default();
+    let mut shown = false;
+    for line in std::io::BufReader::new(r).split(b'\n') {
+        let Ok(line) = line else { break };
+        let line = String::from_utf8_lossy(&line).into_owned();
+        if let Ok(f) = &mut lf {
+            let _ = writeln!(f, "{line}");
+        }
+        let l = line.trim();
+        if live && !l.is_empty() && ACTIVE_BUILDS.load(Ordering::Relaxed) == 1 {
+            let l: String = l.chars().take(room).collect();
+            eprint!("\r\x1b[2K  {}", ui::dim(format!("{name}: {l}")));
+            shown = true;
+        }
+        if tail.len() == 20 {
+            tail.pop_front();
+        }
+        tail.push_back(line);
+    }
+    ACTIVE_BUILDS.fetch_sub(1, Ordering::Relaxed);
+    if shown {
+        eprint!("\r\x1b[2K");
+    }
+    let st = child.wait().map_err(es)?;
+    let secs = start.elapsed().as_secs();
+    let took = if secs >= 60 { format!("{}m{:02}s", secs / 60, secs % 60) } else { format!("{secs}s") };
+    let log_note = match &lf {
+        Ok(_) => format!("log: {}", log.display()),
+        Err(e) => format!("no log: {e}"),
+    };
+    if st.success() {
+        eprintln!("  {}", ui::dim(format!("built {label} in {took}")));
+        return Ok(());
+    }
+    eprintln!("  {}", ui::red(format!("{name}: build failed after {took}; last lines:")));
+    for l in &tail {
+        eprintln!("  {} {l}", ui::red("|"));
+    }
+    Err(format!("build failed ({st}); {log_note}"))
+}
+
+/// HTTPS with a host, no embedded credentials, nothing curl could take another way.
+fn download_url_ok(url: &str) -> bool {
+    let authority = url.strip_prefix("https://").and_then(|u| u.split(['/', '?', '#']).next()).unwrap_or_default();
+    !authority.is_empty() && !authority.contains('@') && !url.contains(['\\', '\r', '\n', '\t', ' '])
 }
 
 /// The commands a gem's own gemspec lists (`s.executables = ["a".freeze, "b".freeze]`).
@@ -1910,18 +2596,23 @@ fn unlink_dest(dest: &Path, dir: &Path) {
 }
 
 /// Delete store entries that aren't the locked version, and grabbit links nothing wants.
-fn prune(paths: &Paths, pkgs: &BTreeMap<String, Pkg>, lock: &BTreeMap<String, Lock>, linked: &[String], envs: &[&str]) {
+/// `reported`: removed packages sync already listed in their section.
+fn prune(paths: &Paths, pkgs: &BTreeMap<String, Pkg>, lock: &BTreeMap<String, Lock>, linked: &[String], envs: &[&str], reported: &[&str]) {
     let mut header = false;
+    // old versions a saved generation still names: `grabbit rollback` relinks them
+    let history = history::kept_dirs(paths);
     for pkg_dir in read_dir(&paths.store) {
         let name = pkg_dir.file_name().unwrap().to_string_lossy().into_owned();
-        if envs.contains(&name.as_str()) || name.starts_with('.') || ["bin", "bin.new", "bin.old"].contains(&name.as_str()) {
-            continue; // an environment's generations, the profile, the runner
+        if envs.contains(&name.as_str()) || name.starts_with('.') || ["bin", "bin.new", "bin.old", "share"].contains(&name.as_str()) {
+            continue; // an environment's generations, the profile, the runner, completions and man pages
         }
         if !pkgs.contains_key(&name) {
-            if !std::mem::replace(&mut header, true) {
-                eprintln!("{}", ui::section("removed", "(no longer in packages.yaml)"));
+            if !reported.contains(&name.as_str()) {
+                if !std::mem::replace(&mut header, true) {
+                    eprintln!("{}", ui::section("removed", "(no longer in packages.yaml)"));
+                }
+                eprintln!("{}", ui::pkg_line(&name, 0, ui::Change::Gone));
             }
-            eprintln!("{}", ui::pkg_line(&name, 0, ui::Change::Gone));
             // a removed environment's section: its files are owned by your subordinate ids
             let is_env = pkg_dir.join("gens").is_dir() || pkg_dir.join("live.conf").exists();
             if is_env {
@@ -1945,7 +2636,7 @@ fn prune(paths: &Paths, pkgs: &BTreeMap<String, Pkg>, lock: &BTreeMap<String, Lo
             continue;
         }
         let keep = lock.get(&name).map(|l| paths.installed_dir(&name, l));
-        for entry in read_dir(&pkg_dir).into_iter().filter(|e| Some(e) != keep.as_ref()) {
+        for entry in read_dir(&pkg_dir).into_iter().filter(|e| Some(e) != keep.as_ref() && !history.contains(e)) {
             if !forget_flatpak(&entry, pkgs) {
                 continue; // an entry whose app id changed: the old app's uninstall failed
             }
@@ -2055,6 +2746,104 @@ fn write_app_desktop(paths: &Paths, name: &str, lines: &[String]) -> Res<()> {
     fs::write(&tmp, lines.join("\n") + "\n").and_then(|_| fs::rename(&tmp, &dest)).map_err(|e| e.to_string())
 }
 
+/// Rebuild `<store>/share` (swapped in whole, like the profile) from the release archives'
+/// completions and man pages, as `options:` asks; with both off it is removed. Everything stays
+/// in the store: man-db finds `share/man` beside the profile's bin on PATH, and the shells get
+/// one line each (Configuration.md).
+fn refresh_share(paths: &Paths, pkgs: &BTreeMap<String, Pkg>, lock: &BTreeMap<String, Lock>, o: &Options) -> Res<()> {
+    let share = paths.store.join("share");
+    // an environment called share, from before the name was reserved: never touch it
+    if share.join("gens").exists() || share.join("live.conf").exists() {
+        return Err(format!("{} holds an environment; rename that environment", share.display()));
+    }
+    if !o.completions && !o.manpages {
+        return match share.exists() {
+            true => fs::remove_dir_all(&share).map_err(|e| format!("{}: {e}", share.display())),
+            false => Ok(()),
+        };
+    }
+    let mut want: BTreeMap<PathBuf, PathBuf> = BTreeMap::new();
+    for (name, pkg) in pkgs {
+        let kind = pkg.kind().0;
+        let Some(l) = lock.get(name).filter(|_| FORGES.contains(&kind) || kind == "feed") else { continue };
+        let mut files = Vec::new();
+        share_files(&paths.installed_dir(name, l), 0, &mut files);
+        for f in files {
+            if let Some(rel) = share_place(&f, o) {
+                want.entry(rel).or_insert(f); // first package by name wins a clash
+            }
+        }
+    }
+    let new = paths.store.join(".share.new");
+    let _ = fs::remove_dir_all(&new);
+    for (rel, target) in &want {
+        let link = new.join(rel);
+        fs::create_dir_all(link.parent().unwrap()).map_err(|e| e.to_string())?;
+        symlink(target, &link).map_err(|e| format!("{}: {e}", link.display()))?;
+    }
+    fs::create_dir_all(&new).map_err(|e| e.to_string())?;
+    match share.is_dir() {
+        true => env_pkg::exchange_paths(&new, &share).map_err(|e| e.to_string())?,
+        false => fs::rename(&new, &share).map_err(|e| e.to_string())?,
+    }
+    let _ = fs::remove_dir_all(&new);
+    Ok(())
+}
+
+/// Regular files of an install, a few levels deep, minus bundled node_modules and dot-dirs.
+fn share_files(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+    for p in read_dir(dir) {
+        let Ok(m) = fs::symlink_metadata(&p) else { continue };
+        let n = p.file_name().unwrap_or_default().to_string_lossy();
+        if m.is_dir() && depth < 4 && !n.starts_with('.') && n != "node_modules" {
+            share_files(&p, depth + 1, out);
+        } else if m.is_file() && m.len() < 1 << 20 {
+            out.push(p);
+        }
+    }
+}
+
+/// Where `f` goes under share/, if it is a completion or man page `o` asks for.
+fn share_place(f: &Path, o: &Options) -> Option<PathBuf> {
+    let n = f.file_name()?.to_str()?;
+    let head = || {
+        let mut buf = [0u8; 16];
+        let k = fs::File::open(f).and_then(|mut h| std::io::Read::read(&mut h, &mut buf)).unwrap_or(0);
+        buf[..k].to_vec()
+    };
+    let exec = fs::metadata(f).is_ok_and(|m| m.permissions().mode() & 0o111 != 0);
+    if o.manpages && !exec {
+        // name.1 or name.1.gz, roff (or gzip) inside; not libfoo.so.1
+        let base = n.strip_suffix(".gz").unwrap_or(n);
+        if let Some((stem, sec)) = base.rsplit_once('.')
+            && !stem.is_empty() && !stem.contains(".so") && sec.len() == 1 && ('1'..='9').contains(&sec.chars().next()?)
+        {
+            let h = head();
+            if h.starts_with(&[0x1f, 0x8b]) || h.starts_with(b".") || h.starts_with(b"'") {
+                return Some(PathBuf::from(format!("man/man{sec}/{n}")));
+            }
+        }
+    }
+    if !o.completions {
+        return None;
+    }
+    if n.starts_with('_') && !n.contains('.') && head().starts_with(b"#compdef") {
+        return Some(PathBuf::from(format!("zsh/site-functions/{n}")));
+    }
+    if let Some(stem) = n.strip_suffix(".fish").filter(|s| !s.is_empty()) {
+        return Some(PathBuf::from(format!("fish/vendor_completions.d/{stem}.fish")));
+    }
+    let in_bash_dir = f.parent().and_then(|d| d.file_name()).is_some_and(|d| d.to_string_lossy().contains("bash"));
+    let stem = n.strip_suffix(".bash-completion").or_else(|| n.strip_suffix(".bash"))
+        .or_else(|| (in_bash_dir && !n.contains('.')).then_some(n))?;
+    // bash sources it on tab: only a real completion script (a .bash library or a script named
+    // bashtop isn't one)
+    let mut text = String::new();
+    let _ = std::io::Read::read_to_string(&mut std::io::Read::take(fs::File::open(f).ok()?, 64 << 10), &mut text);
+    let completion = ["complete -", "complete ", "COMPREPLY", "_init_completion", "_comp_initialize"].iter().any(|m| text.contains(m));
+    (completion && !stem.is_empty() && !stem.starts_with('.')).then(|| PathBuf::from(format!("bash-completion/completions/{stem}")))
+}
+
 fn read_dir(dir: &Path) -> Vec<PathBuf> {
     fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).collect()
 }
@@ -2113,6 +2902,47 @@ fn run_with_input(cmd: &mut Command, input: Option<&str>) -> Res<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn git_refs() {
+        for ok in ["main", "v1.2.3", "release/2.x", "feature_x-y", "0123abcd"] {
+            assert!(git_ref_ok(ok), "{ok}");
+        }
+        for bad in ["", "-x", "/main", ".hidden", "a..b", "a//b", "main/", "a b", "a?b", "a#b", "a%2F", "x\n"] {
+            assert!(!git_ref_ok(bad), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn verify_specs() {
+        let key = "RWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3";
+        assert!(verify_spec_ok("github", "attestation", false).is_ok());
+        assert!(verify_spec_ok("feed", "attestation:helm/helm", false).is_ok());
+        assert!(verify_spec_ok("gitlab", &format!("minisign:{key}"), false).is_ok());
+        assert!(verify_spec_ok("feed", "attestation", false).is_err());
+        assert!(verify_spec_ok("github", "attestation:a/b", false).is_err());
+        assert!(verify_spec_ok("feed", "attestation:-a/b", false).is_err());
+        assert!(verify_spec_ok("github", "attestation", true).is_err());
+        assert!(verify_spec_ok("github", "minisign:x y", false).is_err());
+        assert!(verify_spec_ok("github", "cosign", false).is_err());
+    }
+
+    #[test]
+    fn checksum_files() {
+        let h = "a".repeat(64);
+        assert_eq!(checksum_for(&format!("{}  other.tgz\n{h}  tool-linux.tgz\n", "b".repeat(64)), "tool-linux.tgz"), Some(format!("sha256:{h}")));
+        assert_eq!(checksum_for(&format!("{h} *./dist/tool-linux.tgz"), "tool-linux.tgz"), Some(format!("sha256:{h}")));
+        assert_eq!(checksum_for(&format!("SHA512 (tool-linux.tgz) = {}", "C".repeat(128)), "tool-linux.tgz"), Some(format!("sha512:{}", "c".repeat(128))));
+        assert_eq!(checksum_for(&format!("{h}\n"), "tool-linux.tgz"), Some(format!("sha256:{h}")));
+        assert_eq!(checksum_for(&format!("{h}  tool-linux.tgz.sig"), "tool-linux.tgz"), None);
+        assert_eq!(checksum_for("xyz  tool-linux.tgz", "tool-linux.tgz"), None);
+        let b = "b".repeat(64);
+        assert_eq!(checksum_for(&format!("{h}  linux/t.tgz\n{b}  darwin/t.tgz\n"), "t.tgz"), None);
+        assert_eq!(checksum_for(&format!("{h}  linux/t.tgz\n{b}  t.tgz\n"), "t.tgz"), Some(format!("sha256:{b}")));
+        assert_eq!(checksum_for(&format!("{h}  dist/t.tgz\n"), "t.tgz"), Some(format!("sha256:{h}")));
+        assert!(is_checksum_file("checksums.txt", "t.tgz") && is_checksum_file("SHA256SUMS", "t.tgz") && is_checksum_file("t.tgz.sha256", "t.tgz"));
+        assert!(!is_checksum_file("checksums.txt.sig", "t.tgz") && !is_checksum_file("other.tgz.sha256", "t.tgz") && !is_checksum_file("SHA256SUMS.asc", "t.tgz"));
+    }
 
     #[test]
     fn verify_pins_and_rejects() {
@@ -2266,5 +3096,62 @@ mod tests {
         ];
         assert_eq!(pick(&opencode, "opencode").as_deref(), Some("opencode-linux-x64.tar.gz"));
         assert_eq!(pick(&["tool-darwin-amd64.zip"], "tool"), None);
+    }
+
+    #[test]
+    fn microarch_levels_and_versions() {
+        let level = |n: &str| microarch_level(&n.split(['-', '_', '.']).collect::<Vec<_>>(), ARCHES[0]);
+        assert_eq!(level("tool-linux-x64-v3"), 3);
+        assert_eq!(level("tool-linux-amd64v2"), 2);
+        assert_eq!(level("tool-linux-amd64-v2.3.0"), 0); // a version, not a level
+        assert_eq!(level("tool-v3-linux-amd64"), 0);
+        assert_eq!(microarch_level(&["amd64", "v3"], ARCHES[1]), 0);
+    }
+
+    /// Asset lists from ubi's picker tests (github.com/houseabsolute/ubi, MIT/Apache-2.0), with
+    /// grabbit's answers: ubi prefers AppImages, grabbit leaves them to the `appimage:` section.
+    #[test]
+    fn picker_regressions_from_ubi() {
+        #[rustfmt::skip]
+        let cases: &[(bool, &[&str], &str)] = &[
+            // (musl host, assets, expected pick)
+            (false, &["project-Linux-x86_64.tar.gz"], "project-Linux-x86_64.tar.gz"),
+            (false, &["nvim-linux-arm64.appimage", "nvim-linux-arm64.tar.gz", "nvim-linux-x86_64.appimage", "nvim-linux-x86_64.appimage.zsync", "nvim-linux-x86_64.tar.gz", "nvim-macos-x86_64.tar.gz", "nvim-win64.msi", "nvim-win64.zip", "shasum.txt"], "nvim-linux-x86_64.tar.gz"),
+            (false, &["project-Linux-x86_64.AppImage", "project-Linux-x86_64.tar.gz"], "project-Linux-x86_64.tar.gz"),
+            (false, &["project-Linux-i686.tar.gz", "project-Linux-x86_64.tar.gz"], "project-Linux-x86_64.tar.gz"),
+            (false, &["project-a-Linux.tar.gz", "project-b-Linux-1.64.0.tar.gz"], "project-a-Linux.tar.gz"),
+            (false, &["project-1.64.5-linux-386.tar.gz", "project-1.64.5-linux-amd64.tar.gz"], "project-1.64.5-linux-amd64.tar.gz"),
+            // .7z: tar can't unpack it, and it must never be installed as the binary
+            (false, &["tool-linux-x86_64.7z", "tool-linux-x86_64.tar.gz"], "tool-linux-x86_64.tar.gz"),
+            (false, &["a-Linux-x86_64.7z", "b-Linux-x86_64.7z", "b-Linux-x86_64.tar.gz"], "b-Linux-x86_64.tar.gz"),
+            (false, &["project-a-Linux-x86_64.7z", "project-b-Linux-x86_64", "project-c-Linux-x86_64.tar.gz"], "project-b-Linux-x86_64"),
+            // a zip loses to a tarball of the same build, not to a different tarball
+            (false, &["project-Linux-x86_64.zip", "project-Linux-x86_64.tar.gz"], "project-Linux-x86_64.tar.gz"),
+            (false, &["project-Linux-x86_64.tar.gz", "project-Linux-x86_64.zip"], "project-Linux-x86_64.tar.gz"),
+            (false, &["project-Linux-x86_64.7z", "project-Linux-x86_64.zip", "project-Linux-x86_64.tar.xz"], "project-Linux-x86_64.tar.xz"),
+            (false, &["project-Linux-x86_64.zip", "project-Linux-x86_64.TAR.GZ"], "project-Linux-x86_64.TAR.GZ"),
+            (false, &["project-linux-x64.zip", "project-debug-linux-x64.tar.gz"], "project-linux-x64.zip"),
+            (false, &["project-Linux-x86_64.gz", "project-Linux-x86_64.tar.gz"], "project-Linux-x86_64.tar.gz"),
+            // x86-64 microarch levels: plain first, else the lowest level
+            (false, &["project-linux-386.tar.gz", "project-linux-amd64v3.tar.gz"], "project-linux-amd64v3.tar.gz"),
+            (false, &["project-amd64_v3-linux.tar.gz", "project-x86_64-linux.tar.gz"], "project-x86_64-linux.tar.gz"),
+            (false, &["project-amd64v3-linux.tar.gz", "project-x86_64-linux.tar.gz"], "project-x86_64-linux.tar.gz"),
+            (false, &["project-linux-amd64-v3.7z", "project-linux-amd64.tar.gz"], "project-linux-amd64.tar.gz"),
+            (false, &["project-linux-amd64-v3.tar.gz", "project-linux-amd64.tar.gz"], "project-linux-amd64.tar.gz"),
+            (false, &["project-linux-amd64-v3.tar.gz", "project-linux-amd64-v2.tar.gz"], "project-linux-amd64-v2.tar.gz"),
+            (false, &["tool-v3-linux-amd64.tar.gz"], "tool-v3-linux-amd64.tar.gz"),
+            // musl host: musl first, an unlabelled build when there is none, never glibc
+            (true, &["project-Linux-x86_64.tar.gz"], "project-Linux-x86_64.tar.gz"),
+            (true, &["project-Linux-x86_64-gnu.tar.gz", "project-Linux-x86_64-musl.tar.gz"], "project-Linux-x86_64-musl.tar.gz"),
+            (true, &["project-Linux-x86_64_gnu.tar.gz", "project-Linux-x86_64_musl.tar.gz"], "project-Linux-x86_64_musl.tar.gz"),
+            (true, &["project-Linux-x86_64-glibc.tar.gz", "project-Linux-x86_64-musl.tar.gz"], "project-Linux-x86_64-musl.tar.gz"),
+            (true, &["project-Linux-x86_64.tar.gz", "project-Linux-x86_64-musl.tar.gz"], "project-Linux-x86_64-musl.tar.gz"),
+            (true, &["project-x86_64-unknown-linux-gnu.tar.gz"], ""),
+        ];
+        for (musl, names, want) in cases {
+            let assets: Vec<_> = names.iter().map(|n| serde_json::json!({ "name": n })).collect();
+            let got = pick_asset_for(&assets, "project", ARCHES[0], *musl).map(|a| a["name"].as_str().unwrap()).unwrap_or("");
+            assert_eq!(got, *want, "musl={musl} {names:?}");
+        }
     }
 }

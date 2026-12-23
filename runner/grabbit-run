@@ -6,6 +6,7 @@
 #                   with only NET_RAW/NET_ADMIN/NET_BIND_SERVICE (raw sockets, monitor mode,
 #                   low ports). `grabbit-run sudo|doas <cmd>` does the same.
 #   GRABBIT_GEN=<dir>  use this rootfs instead of $GRABBIT_HOME/current.
+#   GRABBIT_CONTAIN=1  kill whatever the command leaves in the background when it exits (testcmds).
 #   grabbit-run --     pass the next word as the command, including sudo or doas.
 # Runtime settings come from the selected generation, with live.conf for older generations.
 # Commands in raw=() get GRABBIT_RAW=1 automatically; GRABBIT_RAW=0 opts out.
@@ -73,7 +74,7 @@ else
 fi
 ARGS+=(--unshare-pid --proc /proc --ro-bind /sys /sys
       --ro-bind /etc/resolv.conf /etc/resolv.conf --ro-bind /etc/hosts /etc/hosts
-      --share-net --die-with-parent
+      --share-net
       --setenv PATH /usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
       --setenv SHELL /bin/bash)
 # Your locale (LANG, LC_*) when this generation has each one compiled (en_US.utf8 under
@@ -124,14 +125,24 @@ else
   ARGS+=(--unsetenv TERMINFO)
 fi
 
-# The sandbox has its own PID namespace, which dies with the command. Launchers that fork
-# into the background (ghidra's launch.sh bg) would lose their app, so stay alive while
-# anything the command left behind is still running; plain CLI tools exit as before.
-LINGER=(bash -c '"$@"; rc=$?
-  while :; do
-    n=0; for p in /proc/[0-9]*; do case ${p#/proc/} in 1|$$) ;; *) n=$((n+1)) ;; esac; done
-    [ "$n" -gt 0 ] || exit "$rc"; sleep 1
-  done' grabbit-run)
+# The command returns as soon as it exits, and what it left running in the background (a
+# daemon like rbw-agent, an app whose launcher forks) keeps running, as it would on the host.
+# While the command still runs, the sandbox dies with this process (kill, timeout, a closed
+# terminal). bwrap's --die-with-parent can't tell the two apart, so a watcher inside reads
+# bwrap's status pipe, whose write end only the outer bwrap holds: an "exit-code" line means
+# the command finished, end of file without one means bwrap was killed. The watcher is
+# reparented to the sandbox's init, so the command never sees it as a child of its own.
+# The command gets the caller's stdin, stdout and stderr as fds i, o and e: the sandbox's init
+# keeps bwrap's own 0-2 open, and must not hold up a caller that waits for end of file on a
+# pipe, like $(cmd). The \1 line tells the relay on bwrap's stderr that setup is over.
+WATCH=(bash -c 'st=$1 i=$2 o=$3 e=$4 closed=$5; shift 5
+  ( trap "" HUP INT QUIT TERM; cd /; exec {i}<&- {o}>&- {e}>&-
+    { while IFS= read -r l; do case $l in *\"exit-code\"*) exit ;; esac; done
+      kill -KILL -- -1; } <&"$st" >/dev/null 2>&1 & )
+  echo $'"'\\1'"' >&2
+  exec <&"$i" >&"$o" 2>&"$e" {st}<&- {i}<&- {o}>&- {e}>&-
+  for fd in $closed; do eval "exec $fd>&-"; done
+  "$@"' grabbit-run)
 raw=() binds=() exports=() elevate= display=
 CFG=${GRABBIT_CONFIG:-$GRABBIT_HOME/live.conf}
 if [ "$CFG" = "$GRABBIT_HOME/live.conf" ] && [ -d "$R/gen.bin" ]; then
@@ -164,7 +175,6 @@ done
 if [ "${GRABBIT_ROOT:-0}" != 1 ] && [ -z "${GRABBIT_RAW+set}" ]; then
   for c in "${raw[@]}"; do [ "$c" = "$1" ] && GRABBIT_RAW=1 && break; done
 fi
-# Host NVIDIA compute libraries (they need only glibc) so GPU tools like hashcat work.
 # display=x11: GUIs go through XWayland. Otherwise Electron and Chromium apps run natively on
 # Wayland when there is one (Qt and GTK already follow WAYLAND_DISPLAY).
 if [ "${GRABBIT_ROOT:-0}" != 1 ]; then
@@ -174,16 +184,45 @@ if [ "${GRABBIT_ROOT:-0}" != 1 ]; then
     ARGS+=(--setenv ELECTRON_OZONE_PLATFORM_HINT auto)
   fi
 fi
-if [ "${GRABBIT_ROOT:-0}" != 1 ] && [ -e /dev/nvidiactl ] && [ -d "$R/usr/lib/kbinbox/nvidia" ]; then
-  nv=0
-  for f in libnvidia-opencl.so.1 libcuda.so.1 libnvidia-ptxjitcompiler.so.1 libnvidia-nvvm.so.4; do
-    for d in /usr/lib64 /usr/lib /usr/lib/x86_64-linux-gnu; do
-      if [ -e "$d/$f" ] && [ -e "$R/usr/lib/kbinbox/nvidia/$f" ]; then
-        ARGS+=(--ro-bind "$d/$f" "/usr/lib/kbinbox/nvidia/$f"); nv=1; break
-      fi
+# The host NVIDIA driver's own libraries: they must match its kernel module, so no distro's
+# copy will do. 64-bit ones go in N, 32-bit (Steam, Wine) in N/32, told apart by their ELF
+# class (Gentoo keeps 32-bit in /usr/lib, Arch in /usr/lib32, Debian under i386-linux-gnu).
+# Their Vulkan, EGL and GBM configs go beside them, added to the loaders' own search paths.
+if [ "${GRABBIT_ROOT:-0}" != 1 ] && [ "${GRABBIT_RAW:-0}" != 1 ] && [ -e /dev/nvidiactl ] && [ -d "$R/usr/lib/kbinbox/nvidia" ]; then
+  N=/usr/lib/kbinbox/nvidia nv=() nv32=0 vk=
+  shopt -s nullglob
+  for d in /usr/lib64 /usr/lib /usr/lib32 /usr/lib/x86_64-linux-gnu /usr/lib/i386-linux-gnu /usr/lib/aarch64-linux-gnu; do
+    [ -d "$d" ] && [ ! -L "$d" ] || continue
+    libs=("$d"/lib*nvidia*.so* "$d"/libcuda.so* "$d"/libnvoptix.so* "$d"/libnvcuvid.so*)
+    [ ${#libs[@]} -gt 0 ] || continue
+    # one class per dir: read the ELF header of one real library (bash builtins, no forks)
+    h=; for f in "${libs[@]}"; do [ -f "$f" ] && LC_ALL=C read -r -N5 h < "$f" 2>/dev/null && break; done
+    case $h in $'\x7fELF\x02') to=$N ;; $'\x7fELF\x01') to=$N/32; nv32=1 ;; *) continue ;; esac
+    # -e: a link left dangling by a driver update would fail every command
+    for f in "${libs[@]}"; do [ -e "$f" ] && nv+=(--ro-bind "$f" "$to/${f##*/}"); done
+    [ "$to" = "$N" ] && [ -e "$d/gbm/nvidia-drm_gbm.so" ] && nv+=(--ro-bind "$d/gbm/nvidia-drm_gbm.so" "$N/gbm/nvidia-drm_gbm.so")
+  done
+  for c in vulkan/icd.d glvnd/egl_vendor.d egl/egl_external_platform.d; do
+    for f in /usr/share/$c/*nvidia*.json /etc/$c/*nvidia*.json; do
+      [ -e "$f" ] || continue
+      nv+=(--ro-bind "$f" "$N/${c#*/}/${f##*/}")
+      # files, not the dir: Steam's pressure-vessel takes only files here
+      [ "$c" = vulkan/icd.d ] && vk=${vk:+$vk:}$N/icd.d/${f##*/}
     done
   done
-  [ $nv = 1 ] && ARGS+=(--setenv LD_LIBRARY_PATH /usr/lib/kbinbox/nvidia)
+  shopt -u nullglob
+  if [ ${#nv[@]} -gt 0 ]; then
+    lp=$N; [ $nv32 = 1 ] && lp=$N:$N/32
+    # made before the binds: bwrap's own parent dirs would be closed to you (0700)
+    for sub in "" /32 /icd.d /egl_vendor.d /egl_external_platform.d /gbm; do
+      [ -z "$sub" ] && ARGS+=(--perms 0755 --tmpfs "$N") || ARGS+=(--perms 0755 --dir "$N$sub")
+    done
+    ARGS+=("${nv[@]}" --setenv LD_LIBRARY_PATH "$lp"
+      --setenv __EGL_VENDOR_LIBRARY_DIRS "$N/egl_vendor.d:/etc/glvnd/egl_vendor.d:/usr/share/glvnd/egl_vendor.d"
+      --setenv __EGL_EXTERNAL_PLATFORM_CONFIG_DIRS "$N/egl_external_platform.d:/etc/egl/egl_external_platform.d:/usr/share/egl/egl_external_platform.d"
+      --setenv GBM_BACKENDS_PATH "$N/gbm:/usr/lib/gbm:/usr/lib64/gbm:/usr/lib/x86_64-linux-gnu/gbm")
+    [ -n "$vk" ] && ARGS+=(--setenv VK_ADD_DRIVER_FILES "$vk")
+  fi
 fi
 if [ "${GRABBIT_ROOT:-0}" = 1 ]; then
   # Builds never see host files: package scripts (systemd-tmpfiles, postinst) run as
@@ -281,8 +320,23 @@ if [ "${GRABBIT_ROOT:-0}" = 1 ]; then
   # GRABBIT_PKG_CACHE: host dir shared across generations so builds never re-download a
   # package, bound at GRABBIT_CACHE_AT (default apt's; pacman: /var/cache/pacman/pkg).
   [ -n "${GRABBIT_PKG_CACHE:-}" ] && ARGS+=(--bind "$GRABBIT_PKG_CACHE" "${GRABBIT_CACHE_AT:-/var/cache/apt/archives}")
-  exec unshare --user "${MAP[@]}" --setuid 0 --setgid 0 "$B" --bind "$R" / "${ARGS[@]}" -- "$@"
+  exec unshare --user "${MAP[@]}" --setuid 0 --setgid 0 "$B" --bind "$R" / "${ARGS[@]}" --die-with-parent -- "$@"
 fi
 # No --setgid here: it would drop your supplementary groups (video for /dev/nvidia*, /dev/dri).
-exec unshare --user "${MAP[@]}" --setuid 0 "$B" --ro-bind "$R" / "${ARGS[@]}" -- \
-  setpriv --reuid "$uid" --regid "$gid" --keep-groups -- "${LINGER[@]}" "$@"   # keep host groups (video/render for /dev/dri)
+AS_USER=(setpriv --reuid "$uid" --regid "$gid" --keep-groups --)   # keep host groups (video/render for /dev/dri)
+if [ "${GRABBIT_CONTAIN:-0}" = 1 ]; then
+  exec unshare --user "${MAP[@]}" --setuid 0 "$B" --ro-bind "$R" / "${ARGS[@]}" --die-with-parent -- "${AS_USER[@]}" "$@"
+fi
+# A stream the caller closed is /dev/null during setup; WATCH closes it again for the command.
+closed=
+for fd in 0 1 2; do [ -e "/proc/self/fd/$fd" ] || { eval "exec $fd<>/dev/null"; closed+=" $fd"; }; done
+exec {i}<&0 {o}>&1 {e}>&2
+# One pipe: the watcher's read end, and the write end for bwrap, which keeps it out of the sandbox.
+exec {st}< <(:) {st_w}>"/proc/self/fd/$st"
+relay() {   # errors from unshare, bwrap and setpriv, until the command starts
+  exec {st}<&- {st_w}>&- {i}<&- {o}>&- >&"$e" {e}>&-
+  while IFS= read -r l && [ "$l" != $'\1' ]; do printf '%s\n' "$l"; done
+}
+exec </dev/null >/dev/null 2> >(relay)
+exec unshare --user "${MAP[@]}" --setuid 0 "$B" --ro-bind "$R" / "${ARGS[@]}" --json-status-fd "$st_w" -- \
+  "${AS_USER[@]}" "${WATCH[@]}" "$st" "$i" "$o" "$e" "$closed" "$@"

@@ -1,0 +1,17 @@
+# CLI tools straight from GitHub releases: no environments, nothing sandboxed.
+# grabbit picks the asset for your OS, arch and libc; `bin` says which file is the command
+# when the guess isn't enough.
+
+github:
+  fd: sharkdp/fd
+  bat: sharkdp/bat
+  rg: { src: BurntSushi/ripgrep, bin: { rg: "ripgrep-*/rg" } }   # * matches the versioned dir
+  fzf: junegunn/fzf
+  eza: eza-community/eza
+  delta: dandavison/delta
+  zoxide: ajeetdsouza/zoxide
+  starship: starship/starship
+  lazygit: jesseduffield/lazygit
+  gh: { src: cli/cli, bin: { gh: "gh_*/bin/gh" } }
+gitlab:
+  glab: gitlab-org/cli
