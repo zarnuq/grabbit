@@ -10,7 +10,6 @@ minimal=1
 recommends=0
 exclude=(
 )
-keep=3
 auto_gc=1
 elevate=''
 packages=(

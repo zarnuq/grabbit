@@ -11,9 +11,10 @@ use std::process::Command;
 
 use crate::{Lock, Paths, Res, ui};
 
-/// zq: a fixed count. Every kept copy keeps its packages' store dirs, so a big package (a
-/// Proton build) costs one copy per kept version; an `options:` setting is the upgrade path.
-const KEEP: usize = 5;
+/// How many copies to keep, the current one included, unless `options: keep:` says otherwise.
+/// Every copy keeps its packages' store dirs, so a big package (a Proton build) costs one
+/// install per kept version. 1 keeps only what is installed: nothing to roll back to.
+pub const KEEP: std::num::NonZeroUsize = std::num::NonZeroUsize::MIN;
 
 fn dir(paths: &Paths) -> PathBuf {
     paths.store.join(".history")
@@ -50,15 +51,24 @@ fn body(lock: &BTreeMap<String, Lock>) -> Res<String> {
 }
 
 /// Before the first saved generation: save `lock` (the state a sync starts from).
-pub fn seed(paths: &Paths, lock: &BTreeMap<String, Lock>) -> Res<()> {
+pub fn seed(paths: &Paths, lock: &BTreeMap<String, Lock>, keep: usize) -> Res<()> {
     match generations(paths).is_empty() {
-        true => record(paths, lock),
+        true => record(paths, lock, keep),
         false => Ok(()),
     }
 }
 
-/// Save `lock` as the next generation unless it equals the newest; drop all but the last KEEP.
-pub fn record(paths: &Paths, lock: &BTreeMap<String, Lock>) -> Res<()> {
+/// Save `lock` as the next generation unless it equals the newest; drop all but the last `keep`.
+pub fn record(paths: &Paths, lock: &BTreeMap<String, Lock>, keep: usize) -> Res<()> {
+    save(paths, lock)?;
+    let gens = generations(paths);
+    for (_, old) in &gens[..gens.len().saturating_sub(keep)] {
+        let _ = fs::remove_file(old);
+    }
+    Ok(())
+}
+
+fn save(paths: &Paths, lock: &BTreeMap<String, Lock>) -> Res<()> {
     let gens = generations(paths);
     if gens.is_empty() && lock.is_empty() {
         return Ok(()); // nothing installed yet: nothing to go back to
@@ -76,18 +86,15 @@ pub fn record(paths: &Paths, lock: &BTreeMap<String, Lock>) -> Res<()> {
     let tmp = d.join(format!(".{n}.lock.tmp"));
     fs::write(&tmp, format!("# {stamp}\n\n{now}"))
         .and_then(|_| fs::rename(&tmp, d.join(format!("{n}.lock"))))
-        .map_err(|e| format!("{}: {e}", d.display()))?;
-    let total = gens.len() + 1;
-    for (_, old) in gens.iter().take(total.saturating_sub(KEEP)) {
-        let _ = fs::remove_file(old);
-    }
-    Ok(())
+        .map_err(|e| format!("{}: {e}", d.display()))
 }
 
-/// Store dirs a saved generation names, for prune to keep.
-pub fn kept_dirs(paths: &Paths) -> HashSet<PathBuf> {
+/// Store dirs the newest `keep` saved generations name, for prune to keep.
+pub fn kept_dirs(paths: &Paths, keep: usize) -> HashSet<PathBuf> {
     generations(paths)
         .iter()
+        .rev()
+        .take(keep)
         .filter_map(|(_, p)| read(p).ok())
         .flat_map(|l| l.into_iter().map(|(name, entry)| paths.installed_dir(&name, &entry)).collect::<Vec<_>>())
         .collect()
@@ -142,7 +149,7 @@ pub fn target(paths: &Paths, n: Option<u64>) -> Res<(u64, BTreeMap<String, Lock>
     let have = || gens.iter().map(|(n, _)| n.to_string()).collect::<Vec<_>>().join(", ");
     let (g, p) = match n {
         Some(n) => gens.iter().find(|(g, _)| *g == n).ok_or_else(|| format!("no generation {n} (saved: {})", have()))?,
-        None => gens.iter().rev().nth(1).ok_or("no earlier generation to roll back to (grabbit history lists them)")?,
+        None => gens.iter().rev().nth(1).ok_or("no earlier generation to roll back to; to keep some, set `options: { keep: 2 }` or more in packages.yaml")?,
     };
     Ok((*g, read(p)?))
 }
@@ -168,21 +175,26 @@ mod tests {
         let root = std::env::temp_dir().join(format!("grabbit-history-{}", std::process::id()));
         let paths = Paths { config: root.join("p.yaml"), lock: root.join("l"), store: root.clone(), bin: root.join("bin"), legacy_bin: root.join("lb") };
         let mut lock = BTreeMap::from([("fd".to_string(), entry("1"))]);
-        seed(&paths, &lock).unwrap();
-        seed(&paths, &BTreeMap::from([("fd".to_string(), entry("0"))])).unwrap(); // only before the first
-        record(&paths, &lock).unwrap();
-        record(&paths, &lock).unwrap(); // unchanged: no new generation
+        seed(&paths, &lock, 5).unwrap();
+        seed(&paths, &BTreeMap::from([("fd".to_string(), entry("0"))]), 5).unwrap(); // only before the first
+        record(&paths, &lock, 5).unwrap();
+        record(&paths, &lock, 5).unwrap(); // unchanged: no new generation
         assert_eq!(generations(&paths).len(), 1);
         for v in 2..=7 {
             lock.insert("fd".into(), entry(&v.to_string()));
-            record(&paths, &lock).unwrap();
+            record(&paths, &lock, 5).unwrap();
         }
         let gens: Vec<u64> = generations(&paths).into_iter().map(|(n, _)| n).collect();
         assert_eq!(gens, vec![3, 4, 5, 6, 7]);
         let (g, l) = target(&paths, None).unwrap();
         assert_eq!((g, l["fd"].version.as_str()), (6, "6"));
         assert!(target(&paths, Some(1)).is_err());
-        assert!(kept_dirs(&paths).contains(&root.join("fd").join("3")));
+        assert!(kept_dirs(&paths, 5).contains(&root.join("fd").join("3")));
+        assert_eq!(kept_dirs(&paths, 1), HashSet::from([root.join("fd").join("7")]));
+        // a lower count applies on the next sync, also one that changes nothing
+        record(&paths, &lock, 1).unwrap();
+        assert_eq!(generations(&paths).into_iter().map(|(n, _)| n).collect::<Vec<_>>(), vec![7]);
+        assert!(target(&paths, None).is_err());
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -193,7 +205,7 @@ mod tests {
         fs::write(root.join(".history/1.lock"), "[fd]\nversion = \"1\"\nartifact = \"..\"\n").unwrap();
         let paths = Paths { config: root.join("p.yaml"), lock: root.join("l"), store: root.clone(), bin: root.join("bin"), legacy_bin: root.join("lb") };
         assert!(target(&paths, Some(1)).is_err());
-        assert!(kept_dirs(&paths).is_empty());
+        assert!(kept_dirs(&paths, 5).is_empty());
         let _ = fs::remove_dir_all(&root);
     }
 

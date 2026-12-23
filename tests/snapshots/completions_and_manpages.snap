@@ -7,7 +7,6 @@ exit: 0
 --- stderr
 :: github (1) ✓ up to date
 --- store
-.history/1.lock
 .history/2.lock
 .lock
 bin/demo -> [ROOT]/data/grabbit/demo/1/demo
@@ -27,7 +26,6 @@ exit: 0
 --- stderr
 :: github (1) ✓ up to date
 --- store
-.history/1.lock
 .history/2.lock
 .lock
 bin/demo -> [ROOT]/data/grabbit/demo/1/demo
@@ -51,7 +49,6 @@ exit: 0
 --- stderr
 :: github (1) ✓ up to date
 --- store
-.history/1.lock
 .history/2.lock
 .lock
 bin/demo -> [ROOT]/data/grabbit/demo/1/demo
@@ -69,9 +66,8 @@ demo/1/node_modules/x/x.1
 $ grabbit sync
 exit: 1
 --- stderr
-error: [ROOT]/config/grabbit/packages.yaml: options: unknown field `colour`, expected `completions` or `manpages`
+error: [ROOT]/config/grabbit/packages.yaml: options: unknown field `colour`, expected one of `completions`, `manpages`, `keep`
 --- store
-.history/1.lock
 .history/2.lock
 .lock
 bin/demo -> [ROOT]/data/grabbit/demo/1/demo
@@ -91,7 +87,6 @@ exit: 1
 --- stderr
 error: [ROOT]/config/grabbit/packages.yaml: share: pick another name (up to 64 letters, digits, - and _, not starting with -; not a source kind)
 --- store
-.history/1.lock
 .history/2.lock
 .lock
 bin/demo -> [ROOT]/data/grabbit/demo/1/demo

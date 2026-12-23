@@ -124,7 +124,7 @@ install -m755 target/release/grabbit ~/.local/bin/grabbit   # clippy and test do
     `pip install --no-deps <pins>`. `python`/`python3` link to sh shims (a symlinked venv python
     doesn't find its venv). Every pypi venv uses `/usr/bin/python3` (`PYTHON`), never PATH's.
 - `src/history.rs`: `record` (called in `sync` after the lock is saved, before `prune`) saves a
-  changed lock as `<store>/.history/N.lock`, last `KEEP`; `kept_dirs` is what `prune` and the
+  changed lock as `<store>/.history/N.lock`, last `options: keep:` (default `KEEP`, 1); `kept_dirs` is what `prune` and the
   dry-run keep for those. `rollback` passes the merged generation to `sync` as `pins`, which
   only `prepare_all` reads, so output and the lock still compare against the current lock.
 - `src/x.rs`: `grabbit x`, split off in `cli()` before argument parsing (args reach the command

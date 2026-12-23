@@ -1,4 +1,4 @@
-`~/.config/grabbit/packages.yaml` is the whole configuration. Top-level sections say where things come from: `github`, `gitlab`, `codeberg`, `forgejo`, `appimage`, `flathub`, `npm`, `pypi`, `cargo`, `go`, `gem` and `feed` are sources. `options` holds grabbit-wide switches, and `defaults` holds settings every environment gets (see [Environments](Environments.md)). **Any other section is an [environment](Environments.md).**
+`~/.config/grabbit/packages.yaml` is the whole configuration. Top-level sections say where things come from: `github`, `gitlab`, `codeberg`, `forgejo`, `appimage`, `flathub`, `npm`, `pypi`, `cargo`, `go`, `gem` and `feed` are sources. `options` holds grabbit-wide settings, and `defaults` holds settings every environment gets (see [Environments](Environments.md)). **Any other section is an [environment](Environments.md).**
 
 Whole example files for different uses (CLI tools, development, desktop apps, pentesting, verified downloads, several distros) are in [`examples/`](https://github.com/zarnuq/grabbit/tree/main/examples).
 
@@ -175,9 +175,12 @@ feed:
 options:
   completions: true   # shell completions from release archives
   manpages: true      # man pages from release archives
+  keep: 3             # generations of the plain packages, for grabbit rollback
 ```
 
-Both are off by default. When on, `sync` links the completions and man pages it finds in github, gitlab, codeberg, forgejo and feed installs into `share/` in the store (`~/.local/share/grabbit/share`), and nowhere else. Turning both off removes `share/`. A file counts as:
+`keep` counts the current generation. The default is 1: only the installed versions stay on disk and `grabbit rollback` has nothing to go back to. A lower count applies on the next `sync`. Environments have their own [`keep`](Environments.md).
+
+`completions` and `manpages` are off by default. When on, `sync` links the completions and man pages it finds in github, gitlab, codeberg, forgejo and feed installs into `share/` in the store (`~/.local/share/grabbit/share`), and nowhere else. Turning both off removes `share/`. A file counts as:
 
 - a man page: `name.N` or `name.N.gz` (N is 1-9), with roff or gzip inside;
 - a zsh completion: `_name` starting with `#compdef`;

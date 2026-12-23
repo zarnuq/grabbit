@@ -15,7 +15,7 @@ pub(super) fn packages(
 ) -> Res<Vec<String>> {
     let mut plan = Vec::new();
     // old versions a saved generation names stay for `grabbit rollback`, as prune keeps them
-    let history = super::history::kept_dirs(paths);
+    let history = super::history::kept_dirs(paths, super::history_keep(paths));
     let mut commands = BTreeMap::new();
     let mut pending = BTreeSet::new();
     let mut ordered: Vec<_> = pkgs.iter().collect();

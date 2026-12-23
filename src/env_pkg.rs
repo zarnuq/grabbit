@@ -149,7 +149,7 @@ pub struct Env {
     recommends: bool,
     #[serde(default)]
     exclude: Vec<String>,
-    #[serde(default = "three")]
+    #[serde(default = "two")]
     keep: u32,
     #[serde(default = "yes")]
     auto_gc: bool,
@@ -188,8 +188,8 @@ fn auto() -> String {
 fn yes() -> bool {
     true
 }
-fn three() -> u32 {
-    3
+fn two() -> u32 {
+    2
 }
 
 macro_rules! log {
@@ -2158,6 +2158,7 @@ impl Drop for SwitchGuard<'_> {
 /// and `extras=()`: the host's locales come from
 /// whatever shell runs sync (cron, ssh), so they never trigger a rebuild on their own. A
 /// changed locale lands with the next build; until then the runner uses C.UTF-8.
+/// Also without `keep=N`: it only tells gc how many generations to leave.
 fn conf_body(s: &str) -> String {
     let mut in_host = false;
     s.lines()
@@ -2165,7 +2166,7 @@ fn conf_body(s: &str) -> String {
             if *l == "locales=(" || *l == "extras=(" {
                 in_host = true;
             }
-            let keep = !in_host && !l.starts_with('#');
+            let keep = !in_host && !l.starts_with('#') && !l.strip_prefix("keep=").is_some_and(|n| n.parse::<u32>().is_ok());
             if in_host && *l == ")" {
                 in_host = false;
             }
@@ -3532,6 +3533,16 @@ mod tests {
 
     /// The whole rendered config, minus the host-derived blocks, so any change to the format shows
     /// up as a snapshot diff (and would rebuild every environment: review it as such).
+    #[test]
+    fn keep_never_rebuilds() {
+        let env = |keep: &str| toml::from_str::<Env>(&format!("image = \"x/y\"\n{keep}")).unwrap();
+        let (default, three) = (env(""), env("keep = 3"));
+        assert_eq!(default.keep, 2);
+        let (a, b) = (kali_ctx(&default, vec![]).render(), kali_ctx(&three, vec![]).render());
+        assert!(b.contains("\nkeep=3\n") && a != b);
+        assert_eq!(conf_body(&a), conf_body(&b));
+    }
+
     #[test]
     fn rendered_config_snapshot() {
         let env: Env = toml::from_str(

@@ -48,7 +48,9 @@ grabbit help [COMMAND]
 
 ## History and rollback
 
-Each `sync`, `update` or `rollback` that changes `grabbit.lock` saves a copy of it as the next generation in `<store>/.history` (the last 5 are kept). `grabbit history` lists them with their dates and what each changed (`↑ fd v10.1.0 → v10.5.2`), and marks the one that matches the lock now. The first sync after upgrading saves the lock it starts from too, so that sync can already be rolled back. Old versions a saved generation names stay in the store while the package is listed, so `grabbit rollback` relinks them without downloading anything; each kept generation costs disk for the versions only it names.
+Each `sync`, `update` or `rollback` that changes `grabbit.lock` saves a copy of it as the next generation in `<store>/.history` (only the last one is kept unless [`options: keep:`](Configuration.md) says more). `grabbit history` lists them with their dates and what each changed (`↑ fd v10.1.0 → v10.5.2`), and marks the one that matches the lock now. The first sync after upgrading saves the lock it starts from too, so that sync can already be rolled back. Old versions a saved generation names stay in the store while the package is listed, so `grabbit rollback` relinks them without downloading anything; each kept generation costs disk for the versions only it names.
+
+By default there is therefore nothing to roll back to: set `options: { keep: 2 }` or more first.
 
 `grabbit rollback [N]` puts every plain package back at generation N's version (default: the one before the newest), then syncs, which saves a new generation, so a rollback can itself be rolled back. It follows packages.yaml as it is now: a package added since stays as it is, one removed since stays removed, and one whose entry changed since (another `asset`, `build` or `src`) or whose hold excludes the old version resolves again, with a warning. Environments have their own generations: use `grabbit env NAME rollback`.
 

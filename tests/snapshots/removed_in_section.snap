@@ -7,7 +7,6 @@ exit: 0
 --- stderr
 :: github (2) ✓ up to date
 --- store
-.history/1.lock
 .history/2.lock
 .lock
 bin/demo -> [ROOT]/data/grabbit/demo/1/demo
@@ -25,8 +24,6 @@ exit: 0
   ✓ demo 1
   - other
 --- store
-.history/1.lock
-.history/2.lock
 .history/3.lock
 .lock
 bin/demo -> [ROOT]/data/grabbit/demo/1/demo
@@ -40,9 +37,6 @@ exit: 0
 :: github (0)
   - demo
 --- store
-.history/1.lock
-.history/2.lock
-.history/3.lock
 .history/4.lock
 .lock
 bin/

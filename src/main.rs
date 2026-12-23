@@ -72,7 +72,7 @@ struct Pkg {
     r#ref: Option<String>,
 }
 
-/// The top-level `options:` section: grabbit-wide switches, all off by default.
+/// The top-level `options:` section: grabbit-wide settings; the switches are off by default.
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 struct Options {
@@ -82,6 +82,14 @@ struct Options {
     /// link man pages shipped in release archives into <store>/share/man
     #[serde(default)]
     manpages: bool,
+    /// how many generations of the plain packages to keep, the current one included
+    #[serde(default)]
+    keep: Option<std::num::NonZeroUsize>,
+}
+
+/// `options: keep:`, or the default. The manifest was loaded before, so its options are valid.
+fn history_keep(paths: &Paths) -> usize {
+    read_options(&paths.config).ok().and_then(|o| o.keep).unwrap_or(history::KEEP).get()
 }
 
 fn read_options(path: &Path) -> Res<Options> {
@@ -1051,7 +1059,8 @@ fn sync(paths: &Paths, pkgs: &BTreeMap<String, Pkg>, lock: &mut BTreeMap<String,
     let mut failed = Vec::new();
     let mut linked = Vec::new();
     // the first sync with history: save the lock as it was, so this sync can be rolled back
-    if let Err(e) = history::seed(paths, lock) {
+    let keep = history_keep(paths);
+    if let Err(e) = history::seed(paths, lock, keep) {
         eprintln!("{} history not saved: {e}", ui::yellow("warning:"));
     }
     let mut owner: BTreeMap<String, &str> = BTreeMap::new();
@@ -1119,7 +1128,7 @@ fn sync(paths: &Paths, pkgs: &BTreeMap<String, Pkg>, lock: &mut BTreeMap<String,
     lock.retain(|name, _| pkgs.contains_key(name));
     save_lock(paths, lock)?;
     // before prune, which keeps the store dirs of every saved generation
-    if let Err(e) = history::record(paths, lock) {
+    if let Err(e) = history::record(paths, lock, keep) {
         eprintln!("{} history not saved: {e}", ui::yellow("warning:"));
     }
     for (dest, dir) in removed {
@@ -2600,7 +2609,7 @@ fn unlink_dest(dest: &Path, dir: &Path) {
 fn prune(paths: &Paths, pkgs: &BTreeMap<String, Pkg>, lock: &BTreeMap<String, Lock>, linked: &[String], envs: &[&str], reported: &[&str]) {
     let mut header = false;
     // old versions a saved generation still names: `grabbit rollback` relinks them
-    let history = history::kept_dirs(paths);
+    let history = history::kept_dirs(paths, history_keep(paths));
     for pkg_dir in read_dir(&paths.store) {
         let name = pkg_dir.file_name().unwrap().to_string_lossy().into_owned();
         if envs.contains(&name.as_str()) || name.starts_with('.') || ["bin", "bin.new", "bin.old", "share"].contains(&name.as_str()) {

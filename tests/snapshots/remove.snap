@@ -42,7 +42,6 @@ exit: 0
 :: removed (no longer in packages.yaml)
   - gone
 --- store
-.history/1.lock
 .history/2.lock
 .lock
 bin/keep -> [ROOT]/data/grabbit/keep/1/keep
