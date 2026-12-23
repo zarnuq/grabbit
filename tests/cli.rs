@@ -264,6 +264,7 @@ fn a_removed_package_shows_in_its_section() {
 #[test]
 fn bootstrap_adds_a_module_section() {
     let f = Fixture::new();
+    f.fake_unshare();
     f.manifest("# mine\ngithub:\n  demo: o/demo\n");
     let unknown = f.transcript(&["env", "nope", "bootstrap"]);
     // the fixture's curl fails, so the image pull does; the section is added first
@@ -277,6 +278,7 @@ fn bootstrap_adds_a_module_section() {
 #[test]
 fn an_empty_section_is_bootstrapped() {
     let f = Fixture::new();
+    f.fake_unshare();
     f.manifest("void:\n  packages:\n");
     snap("empty_section", &f, &[&["sync", "--dry-run"], &["sync"]]);
 }

@@ -51,6 +51,12 @@ impl Fixture {
         fs::set_permissions(self.0.join(path), fs::Permissions::from_mode(0o755)).unwrap();
     }
 
+    /// A fake `unshare` that runs its command directly: these tests need no namespaces, and
+    /// CI's util-linux 2.39 can't build grabbit's ID map.
+    pub fn fake_unshare(&self) {
+        self.executable("commands/unshare", "#!/bin/sh\nwhile :; do case $1 in --setuid|--setgid) shift 2 ;; --*) shift ;; *) exec \"$@\" ;; esac; done\n");
+    }
+
     pub fn manifest(&self, text: &str) {
         self.write("config/grabbit/packages.yaml", text);
     }

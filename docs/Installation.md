@@ -34,7 +34,7 @@ export PATH="$HOME/.local/share/grabbit/bin:$PATH"
 |---|---|
 | everything | `curl`, `tar`, `unzip`, `sha256sum` |
 | npm / pypi / cargo / go / gem entries | `npm`, `python3`, `cargo`, `go`, `gem` (ruby) |
-| environments | `bwrap`, `unshare`, `hardlink`, and entries for you in `/etc/subuid` and `/etc/subgid` |
+| environments | `bwrap`, `unshare` (util-linux newer than 2.39, so not Ubuntu 24.04's), `hardlink`, and entries for you in `/etc/subuid` and `/etc/subgid` |
 | `flathub:` entries | `flatpak` from your distro's packages |
 | AppImages | nothing extra: no FUSE, no libappimage |
 

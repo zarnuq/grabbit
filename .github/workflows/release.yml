@@ -23,12 +23,9 @@ jobs:
       - uses: actions/checkout@v5
       - name: Rust toolchain
         run: rustup toolchain install stable --profile minimal --target ${{ matrix.target }} && rustup default stable
-      - name: Allow unprivileged user namespaces (Ubuntu 24.04 blocks them; the tests run unshare)
-        if: matrix.test
-        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - name: Test
         if: matrix.test
-        run: cargo test --release --locked
+        run: cargo test --release --locked --no-fail-fast
       - name: Build
         run: cargo build --release --locked --target ${{ matrix.target }}
       - name: Package
