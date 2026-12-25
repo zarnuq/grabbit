@@ -1,0 +1,25 @@
+#!/bin/bash
+
+PATH=${PATH#"${0%/*}:"}
+if [ "$#" = 1 ] && [[ $1 != -* ]] && [ -n "${DBUS_SESSION_BUS_ADDRESS:-}" ] &&
+   command -v gio >/dev/null && command -v gdbus >/dev/null &&
+   gdbus call --session --timeout 2 --dest org.freedesktop.portal.Desktop \
+     --object-path /org/freedesktop/portal/desktop --method org.freedesktop.DBus.Properties.Get \
+     org.freedesktop.portal.OpenURI version >/dev/null 2>&1; then
+  # GIO normally tries local handlers before the portal. Hide MIME and desktop
+  # registrations for this process so the host picks the handler. GIO waits
+  # for the portal response and passes file descriptors for local paths.
+  export GIO_USE_PORTALS=1 GTK_USE_PORTAL=1
+  export XDG_DATA_HOME=/dev/null XDG_DATA_DIRS=/dev/null
+  export XDG_CONFIG_HOME=/dev/null XDG_CONFIG_DIRS=/dev/null
+  exec gio open -- "$1"
+fi
+
+if command -v xdg-open >/dev/null; then
+  exec xdg-open "$@"
+fi
+if [ "$#" = 1 ] && command -v gio >/dev/null; then
+  exec gio open -- "$1"
+fi
+printf 'grabbit: no desktop opener is available\n' >&2
+exit 127

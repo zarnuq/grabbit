@@ -21,6 +21,7 @@ exit: 1
 ==> added void: to [ROOT]/config/grabbit/packages.yaml
 error: no image ghcr.io/void-linux/void-glibc:latest on ghcr.io (curl exited with exit status: 99)
 --- store
+.desktop-bin/xdg-open
 .grabbit-run
 .lock
 bin/

@@ -143,7 +143,7 @@ WATCH=(bash -c 'st=$1 i=$2 o=$3 e=$4 closed=$5; shift 5
   exec <&"$i" >&"$o" 2>&"$e" {st}<&- {i}<&- {o}>&- {e}>&-
   for fd in $closed; do eval "exec $fd>&-"; done
   "$@"' grabbit-run)
-raw=() binds=() exports=() elevate= display=
+raw=() binds=() ro_binds=() exports=() elevate= display=
 CFG=${GRABBIT_CONFIG:-$GRABBIT_HOME/live.conf}
 if [ "$CFG" = "$GRABBIT_HOME/live.conf" ] && [ -d "$R/gen.bin" ]; then
   while IFS= read -r -d '' key || [ -n "$key" ]; do
@@ -154,6 +154,7 @@ if [ "$CFG" = "$GRABBIT_HOME/live.conf" ] && [ -d "$R/gen.bin" ]; then
     case $key in
       raw) raw+=("$val") ;;
       binds) binds+=("$val") ;;
+      ro_binds) ro_binds+=("$val") ;;
       exports) exports+=("$val") ;;
       elevate) elevate=$val ;;
       display) display=$val ;;
@@ -178,7 +179,13 @@ fi
 # display=x11: GUIs go through XWayland. Otherwise Electron and Chromium apps run natively on
 # Wayland when there is one (Qt and GTK already follow WAYLAND_DISPLAY).
 if [ "${GRABBIT_ROOT:-0}" != 1 ]; then
-  if [ "${display:-auto}" = x11 ]; then
+  wayland_socket=${WAYLAND_DISPLAY:-}
+  case $wayland_socket in
+    /*|'') ;;
+    *) wayland_socket=${XDG_RUNTIME_DIR:-}/$wayland_socket ;;
+  esac
+  if [ "${display:-auto}" = x11 ] ||
+     { [ "${display:-auto}" = auto ] && [ -n "${DISPLAY:-}" ] && [ -n "$wayland_socket" ] && [ ! -S "$wayland_socket" ]; }; then
     ARGS+=(--unsetenv WAYLAND_DISPLAY --setenv QT_QPA_PLATFORM xcb --setenv GDK_BACKEND x11 --setenv ELECTRON_OZONE_PLATFORM_HINT x11)
   elif [ -n "${WAYLAND_DISPLAY:-}" ] && [ -z "${ELECTRON_OZONE_PLATFORM_HINT+set}" ]; then
     ARGS+=(--setenv ELECTRON_OZONE_PLATFORM_HINT auto)
@@ -239,6 +246,15 @@ elif [ "${GRABBIT_RAW:-0}" != 1 ]; then   # raw mode: the helper builds its own 
     fi
   fi
   ARGS+=(--bind /tmp /tmp --bind /run /run)
+  if [ -n "${DBUS_SESSION_BUS_ADDRESS:-}" ]; then
+    desktop_bin=$(dirname -- "$(realpath -- "${BASH_SOURCE[0]}")")/.desktop-bin
+    case $desktop_bin in
+      /home/*|/tmp/*|/run/*|"${home_c:-/home}"/*|"$homes_c"/*)
+        if [ -x "$desktop_bin/xdg-open" ]; then
+          ARGS+=(--setenv PATH "$desktop_bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
+        fi ;;
+    esac
+  fi
   # Your system fonts, beside the generation's own (fontconfig reads /usr/local/share/fonts);
   # ~/.local/share/fonts and ~/.config/fontconfig come with your home.
   if [ -d /usr/share/fonts ] && [ -d "$R/usr/local/share/fonts/host" ]; then
@@ -261,6 +277,18 @@ elif [ "${GRABBIT_RAW:-0}" != 1 ]; then   # raw mode: the helper builds its own 
     [ -e "$b" ] || continue
     if [ -e "$R$b" ]; then ARGS+=(--bind "$b" "$b")
     else echo "grabbit-run: this generation has no mount point for $b (run: grabbit env NAME switch)" >&2; fi
+  done
+  for b in "${ro_binds[@]}"; do
+    case $b in /*) ;; *) continue ;; esac
+    [ -e "$b" ] || continue
+    root=$(realpath -- "$R")
+    point=$(realpath -s -- "$root$b")
+    if [ "$(realpath -e -- "$point" 2>/dev/null)" = "$point" ] &&
+       { { [ -d "$b" ] && [ -d "$point" ]; } || { [ ! -d "$b" ] && [ -f "$point" ]; }; }; then
+      ARGS+=(--ro-bind "$b" "$b")
+    else
+      echo "grabbit-run: this generation has no usable mount point for $b (run grabbit env NAME switch)" >&2
+    fi
   done
 fi
 

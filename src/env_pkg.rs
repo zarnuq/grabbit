@@ -17,7 +17,7 @@ use std::ffi::{CString, OsString, c_int, c_long, c_uint};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, Write};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::symlink;
+use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -29,6 +29,7 @@ pub const RESERVED: &[&str] = &[
 ];
 
 const RUNNER: &str = include_str!("../runner/grabbit-run");
+const DESKTOP_OPEN: &str = include_str!("../runner/xdg-open");
 const GENERATION_BIN: &str = "gen.bin";
 const GENERATION_RUNTIME: &str = "gen.runtime";
 const ACTIVE_BIN: &str = "current/gen.bin";
@@ -58,22 +59,29 @@ pub fn exchange_paths(a: &Path, b: &Path) -> std::io::Result<()> {
 /// commands are links or wrappers that run it; the profile links `grabbit-run` to it.
 pub fn install_runner(store: &Path) -> Res<PathBuf> {
     let p = store.join(".grabbit-run");
-    if fs::read_to_string(&p).is_ok_and(|cur| cur == RUNNER) {
-        return Ok(p);
+    install_script(&store.join(".desktop-bin/xdg-open"), DESKTOP_OPEN)?;
+    install_script(&p, RUNNER)?;
+    Ok(p)
+}
+
+fn install_script(p: &Path, script: &str) -> Res<()> {
+    if fs::read_to_string(p).is_ok_and(|cur| cur == script) {
+        return Ok(());
     }
+    let store = p.parent().expect("installed script has a parent");
     fs::create_dir_all(store).map_err(es)?;
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |t| t.as_nanos());
-    let tmp = store.join(format!(".grabbit-run.{}.{stamp}.new", std::process::id()));
+    let tmp = store.join(format!(".{}.{}.{stamp}.new", p.file_name().expect("installed script has a name").to_string_lossy(), std::process::id()));
     let mut file = OpenOptions::new().write(true).create_new(true).open(&tmp).map_err(es)?;
     if let Err(e) = file
-        .write_all(RUNNER.as_bytes())
+        .write_all(script.as_bytes())
         .and_then(|_| file.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o755)))
-        .and_then(|_| fs::rename(&tmp, &p))
+        .and_then(|_| fs::rename(&tmp, p))
     {
         let _ = fs::remove_file(&tmp);
         return Err(format!("{}: {e}", p.display()));
     }
-    Ok(p)
+    Ok(())
 }
 
 /// A name that is safe as a file name in bin/ and inside a generated shell wrapper.
@@ -159,6 +167,8 @@ pub struct Env {
     raw: Vec<String>,
     #[serde(default)]
     binds: Vec<String>,
+    #[serde(default)]
+    ro_binds: Vec<String>,
     #[serde(default)]
     testcmd: Vec<String>,
     #[serde(default)]
@@ -326,6 +336,15 @@ fi"#;
         self.home.join("bin")
     }
 
+    pub(super) fn desktop_settings(&self) -> (&str, &[String], &[String]) {
+        (&self.env.display, &self.env.binds, &self.env.ro_binds)
+    }
+
+    pub(super) fn generation_has_tool(root: &Path, command: &str) -> bool {
+        ["/usr/local/sbin", "/usr/local/bin", "/usr/sbin", "/usr/bin", "/sbin", "/bin"].into_iter()
+            .any(|dir| generation_executable(root, &format!("{dir}/{command}")))
+    }
+
     /// The current generation's packages and versions (its gen.lock), and its number.
     pub fn current_versions(&self) -> Option<(u64, BTreeMap<String, String>)> {
         let g = self.current()?;
@@ -470,6 +489,9 @@ fi"#;
         if let Some(b) = e.binds.iter().find(|b| !b.starts_with('/')) {
             return Err(format!("{who}: binds entries must be absolute paths: {b}"));
         }
+        if let Some(b) = e.ro_binds.iter().find(|b| !b.starts_with('/') || b.trim_matches('/').is_empty() || b.split('/').any(|s| matches!(s, "." | ".."))) {
+            return Err(format!("{who}: ro_binds entries must name absolute paths below /: {b}"));
+        }
         Ok(())
     }
 
@@ -544,6 +566,9 @@ fi"#;
         s += &arr("exports", &exports);
         s += &arr("raw", &e.raw);
         s += &arr("binds", &e.binds);
+        if !e.ro_binds.is_empty() {
+            s += &arr("ro_binds", &e.ro_binds);
+        }
         s += &arr("smoke", &self.smoke_commands().map(String::from).collect::<Vec<_>>());
         s += &arr("hooks", &e.hooks);
         // only when set: a new key in every config would rebuild every environment once
@@ -571,12 +596,7 @@ fi"#;
             _ => apk,
         };
         let mut v: Vec<(&str, &str)> = vec![];
-        let wayland = match e.display.as_str() {
-            // or a Wayland session's socket, for a build from cron or ssh
-            "auto" => std::env::var_os("WAYLAND_DISPLAY").is_some_and(|d| !d.is_empty()) || wayland_socket(),
-            d => d == "wayland",
-        };
-        if wayland {
+        if e.display != "x11" {
             v.extend(by_backend(
                 &[("libqt6gui6", "qt6-wayland"), ("libqt6gui6t64", "qt6-wayland"), ("libqt5gui5", "qtwayland5"), ("libqt5gui5t64", "qtwayland5")],
                 &[("qt6-base", "qt6-wayland"), ("qt5-base", "qt5-wayland")],
@@ -756,7 +776,7 @@ fi"#;
             parse_config(&conf).map_err(|e| format!("{}: {e}", path.display()))?
         };
         let mut runtime = String::new();
-        for key in ["raw", "binds", "exports", "elevate", "display"] {
+        for key in ["raw", "binds", "ro_binds", "exports", "elevate", "display"] {
             for value in settings.get(key).into_iter().flatten() {
                 if value.contains('\0') {
                     return Err(format!("{key}: embedded NUL in {}", path.display()));
@@ -851,10 +871,14 @@ fi"#;
         self.activate(n)?;
         let bin = self.bin_dir();
         log!("{}: current -> generation {n} ({} commands in {})", self.name, crate::read_dir(&bin).len(), bin.display());
+        self.refresh_desktop(n);
+        Ok(())
+    }
+
+    fn refresh_desktop(&self, n: u64) {
         if let Err(e) = self.export_desktop(&self.gen_dir(n)) {
             log!("warning: {}: menu entries not updated: {e}", self.name);
         }
-        Ok(())
     }
 
     fn activate(&self, n: u64) -> Res<()> {
@@ -917,8 +941,9 @@ fi"#;
         let mut seen_cmds = BTreeSet::new();
         // Entries first, then originals a menu package renamed aside (Kali: org.wireshark.
         // Wireshark.desktop.disabled-by-kali-menu, replaced by one that runs a pkexec script):
-        // they count only for commands no entry runs directly.
-        let mut files: Vec<(PathBuf, String)> = vec![];
+        // they count only for commands no entry runs directly. In each half the ones a menu
+        // shows come before the hidden ones (remmina's URL handler runs its launcher's command).
+        let mut files: Vec<(bool, bool, String, String)> = vec![];
         for aside in [false, true] {
             for dir in &dirs {
                 for f in crate::read_dir(dir) {
@@ -928,19 +953,35 @@ fi"#;
                         (true, Some((b, rest))) if rest.starts_with('.') => format!("{b}.desktop"),
                         _ => continue,
                     };
-                    files.push((f, file));
+                    let Ok(text) = fs::read_to_string(&f) else { continue };
+                    files.push((aside, desktop_hidden(&text), file, text));
                 }
             }
         }
+        files.sort_by_key(|(aside, hidden, ..)| (*aside, *hidden)); // stable: earlier directories stay first
         {
-            for (f, file) in files {
+            for (_, hidden, file, text) in files {
                 let file = file.as_str();
-                let Ok(text) = fs::read_to_string(&f) else { continue };
+                if hidden && want.contains_key(&format!("{prefix}{file}")) {
+                    continue; // the same file name in another directory, running another command
+                }
                 let Some(cmd) = desktop_cmd(&text).filter(|c| exported.contains(c)) else { continue };
                 if !safe_cmd(file.trim_end_matches(".desktop")) || !seen_cmds.insert(cmd.clone()) {
                     continue; // one entry per command: the package's own comes first
                 }
-                let out = rewrite_desktop(&text, &bin, &exported, |icon| self.icon_path(d, icon));
+                let out = rewrite_desktop(&text, &bin, &exported, |icon| self.icon_path(d, icon), |command| {
+                    let cmd = command.rsplit('/').next()?;
+                    if !safe_cmd(cmd) || (command.contains('/') && !command.starts_with('/')) {
+                        return None;
+                    }
+                    let path = if command.starts_with('/') {
+                        generation_executable(d, command).then(|| command.to_owned())?
+                    } else {
+                        Self::generation_has_tool(d, cmd).then(|| cmd.to_owned())?
+                    };
+                    let home = PathBuf::from(format!("GRABBIT_HOME={}", self.home.display()));
+                    Some(format!("/usr/bin/env {} {} -- {}", desktop_exec_path(&home), desktop_exec_path(&self.runner), desktop_exec_path(Path::new(&path))))
+                });
                 want.insert(format!("{prefix}{file}"), out);
             }
         }
@@ -1331,7 +1372,7 @@ fi"#;
         if hs != Path::new("/home") {
             pts.push(PathBuf::from(format!("d{}", hs.display()))); // Silverblue: /home -> /var/home
         }
-        for b in &self.env.binds {
+        for b in self.env.binds.iter().chain(&self.env.ro_binds) {
             let p = Path::new(b);
             if p.is_dir() {
                 pts.push(PathBuf::from(format!("d{b}")));
@@ -2011,7 +2052,11 @@ fi"#;
             SyncAction::Init => return self.init_locked(false),
             SyncAction::Build => self.switch_locked(false, false)?,
             SyncAction::Activate(g) | SyncAction::RefreshExports(g) => self.flip(g)?,
-            SyncAction::Unchanged => {}
+            SyncAction::Unchanged => {
+                if let Some(g) = self.current() {
+                    self.refresh_desktop(g);
+                }
+            }
         }
         self.refresh_live_conf(&conf);
         Ok(())
@@ -2254,6 +2299,11 @@ fn desktop_cmd(text: &str) -> Option<String> {
     (!cmd.is_empty()).then_some(cmd)
 }
 
+/// Whether menus leave the entry out: a URL or file handler, or one marked deleted.
+fn desktop_hidden(text: &str) -> bool {
+    desktop_section(text).iter().filter_map(|l| l.split_once('=')).any(|(k, v)| matches!(k.trim(), "NoDisplay" | "Hidden") && v.trim() == "true")
+}
+
 /// The lines of the [Desktop Entry] group.
 fn desktop_section(text: &str) -> Vec<&str> {
     let mut on = false;
@@ -2302,14 +2352,20 @@ pub fn desktop_exec_path(path: &Path) -> String {
 }
 
 /// Import display fields and only commands routed through the environment's exported bin.
-fn rewrite_desktop(text: &str, bin: &Path, exported: &BTreeSet<String>, icon: impl Fn(&str) -> Option<String>) -> String {
-    let fields = |lines: &[&str], out: &mut String| -> Option<()> {
+fn rewrite_desktop(text: &str, bin: &Path, exported: &BTreeSet<String>, icon: impl Fn(&str) -> Option<String>, action_exec: impl Fn(&str) -> Option<String>) -> String {
+    let fields = |lines: &[&str], out: &mut String, action: bool| -> Option<()> {
         let (cmd, args) = desktop_exec(lines.iter().find_map(|l| l.strip_prefix("Exec="))?)?;
-        let cmd = cmd.rsplit('/').next()?;
-        if !exported.contains(cmd) {
+        let name = cmd.rsplit('/').next()?;
+        let launcher = if action && cmd.starts_with('/') {
+            action_exec(cmd)?
+        } else if exported.contains(name) {
+            desktop_exec_path(&bin.join(name))
+        } else if action {
+            action_exec(cmd)?
+        } else {
             return None;
-        }
-        out.push_str(&format!("Exec={}{}{args}\n", desktop_exec_path(&bin.join(cmd)), if args.is_empty() { "" } else { " " }));
+        };
+        out.push_str(&format!("Exec={launcher}{}{args}\n", if args.is_empty() { "" } else { " " }));
         for line in lines {
             let Some((key, value)) = line.split_once('=') else { continue };
             match key.split('[').next().unwrap() {
@@ -2326,31 +2382,32 @@ fn rewrite_desktop(text: &str, bin: &Path, exported: &BTreeSet<String>, icon: im
     };
     let main = desktop_section(text);
     let mut out = String::from("[Desktop Entry]\n");
-    if fields(&main, &mut out).is_none() {
+    if fields(&main, &mut out, false).is_none() {
         return String::new();
     }
-    let requested = main.iter().find_map(|l| l.strip_prefix("Actions=")).unwrap_or("").split(';').collect::<BTreeSet<_>>();
+    let requested = main.iter().find_map(|l| l.strip_prefix("Actions=")).unwrap_or("").split(';');
     let lines: Vec<_> = text.lines().collect();
     let mut actions = BTreeMap::new();
     for (i, line) in lines.iter().enumerate() {
         let Some(action) = line.strip_prefix("[Desktop Action ").and_then(|s| s.strip_suffix(']')) else { continue };
-        if !requested.contains(action) || !safe_cmd(action) {
+        if !safe_cmd(action) {
             continue;
         }
         let end = lines[i + 1..].iter().position(|l| l.starts_with('[')).map_or(lines.len(), |n| i + 1 + n);
         let mut content = format!("[Desktop Action {action}]\n");
-        if fields(&lines[i + 1..end], &mut content).is_some() {
+        if fields(&lines[i + 1..end], &mut content, true).is_some() {
             actions.insert(action, content);
         }
     }
+    let actions: Vec<_> = requested.filter_map(|name| Some((name, actions.remove(name)?))).collect();
     if !actions.is_empty() {
         out.push_str("Actions=");
-        for action in actions.keys() {
+        for (action, _) in &actions {
             out.push_str(action);
             out.push(';');
         }
         out.push('\n');
-        for action in actions.values() {
+        for (_, action) in &actions {
             out.push('\n');
             out.push_str(action);
         }
@@ -2388,6 +2445,16 @@ fn resolve_in(root: &Path, path: &str) -> Option<String> {
         }
     }
     Some(format!("/{}", out.join("/")))
+}
+
+fn generation_executable(root: &Path, path: &str) -> bool {
+    let owned = |path: &str| ["/usr/", "/bin/", "/sbin/", "/opt/"].iter().any(|prefix| path.starts_with(prefix));
+    owned(path) && !path.split('/').any(|part| matches!(part, "." | "..")) &&
+        resolve_in(root, path).is_some_and(|resolved| {
+            owned(&resolved) &&
+                fs::metadata(root.join(resolved.trim_start_matches('/')))
+                    .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        })
 }
 
 /// Links in the generation's bin dirs that resolve to one of `files` (a package file list).
@@ -3277,19 +3344,6 @@ pub fn host_locales() -> Vec<String> {
     v
 }
 
-/// A wayland-N socket in the user's runtime dir: a Wayland session is running.
-fn wayland_socket() -> bool {
-    let dir = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).or_else(|| {
-        let uid = run(Command::new("id").arg("-u")).ok()?;
-        Some(PathBuf::from(format!("/run/user/{uid}")))
-    });
-    dir.and_then(|d| fs::read_dir(d).ok()).into_iter().flatten().flatten().any(|e| {
-        let n = e.file_name();
-        let n = n.to_string_lossy();
-        n.starts_with("wayland-") && !n.ends_with(".lock")
-    })
-}
-
 /// The host's GPU vendors (amd, intel, nvidia), from the PCI vendor ids of its DRM cards.
 fn host_gpus() -> Vec<String> {
     let mut v: Vec<String> = fs::read_dir("/sys/class/drm")
@@ -3441,10 +3495,16 @@ mod tests {
         assert_eq!(desktop_cmd("[Desktop Entry]\nType=Link\nExec=x\n"), None);
         assert_eq!(desktop_cmd("[Desktop Entry]\nExec=\"/usr/bin/ghidra\"\n").as_deref(), Some("ghidra"));
         let exported: BTreeSet<String> = ["wireshark".to_string()].into();
-        let out = rewrite_desktop(text, Path::new("/b"), &exported, |i| Some(format!("/c/{i}.svg")));
+        let out = rewrite_desktop(text, Path::new("/b"), &exported, |i| Some(format!("/c/{i}.svg")), |cmd| {
+            (cmd == "/usr/bin/wireshark").then(|| format!("/runner -- {cmd}"))
+        });
         assert!(out.contains("Exec=/b/wireshark %f\n") && out.contains("Icon=/c/org.wireshark.Wireshark.svg\n"));
-        assert!(out.contains("Actions=y;\n") && out.contains("Exec=/b/wireshark -k\n"));
+        assert!(out.contains("Actions=y;\n") && out.contains("Exec=/runner -- /usr/bin/wireshark -k\n"));
         assert!(!out.contains("TryExec") && !out.contains("/usr/bin/other") && !out.contains("DBusActivatable"));
+        let out = rewrite_desktop(&text.replace("Actions=x;y;", "Actions=y;x;"), Path::new("/b"), &exported, |_| None, |cmd| {
+            Some(format!("/runner -- {cmd}"))
+        });
+        assert!(out.contains("Actions=y;x;\n") && out.contains("Exec=/runner -- /usr/bin/other\n"));
         assert_eq!(desktop_exec_path(Path::new("/a b/%c")), "\"/a b/%%c\"");
     }
 

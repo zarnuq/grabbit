@@ -16,6 +16,7 @@ exit: 1
 --- stderr
 error: env void: no image ghcr.io/void-linux/void-glibc:latest on ghcr.io (curl exited with exit status: 99)
 --- store
+.desktop-bin/xdg-open
 .grabbit-run
 .lock
 bin/grabbit-run -> [ROOT]/data/grabbit/.grabbit-run

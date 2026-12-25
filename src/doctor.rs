@@ -5,8 +5,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs::{self, File, Metadata};
 use std::io::ErrorKind;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 const RAW: &str = "/usr/local/libexec/grabbit-raw";
 
@@ -32,6 +33,41 @@ fn available(tool: &str, path: &[PathBuf]) -> bool {
         return fs::metadata(tool).is_ok_and(|m| executable(&m));
     }
     path.iter().any(|dir| fs::metadata(dir.join(tool)).is_ok_and(|m| executable(&m)))
+}
+
+fn desktop(path: &[PathBuf], x11: bool, wayland: Option<&Path>) {
+    let socket = wayland.is_some_and(|p| fs::metadata(p).is_ok_and(|m| m.file_type().is_socket()));
+    let display = match (socket, x11) {
+        (true, true) => "Wayland and X11/XWayland",
+        (true, false) => "Wayland",
+        (false, true) => "X11",
+        (false, false) => "no usable display detected",
+    };
+    println!("desktop  {display}");
+    if let Some(p) = wayland.filter(|_| !socket) {
+        println!("warning  Wayland socket {} is unavailable", p.display());
+    }
+    if let Some(p) = env::var_os("XAUTHORITY").map(PathBuf::from).filter(|p| x11 && !p.is_file()) {
+        println!("warning  X11 authority file {} is unavailable", p.display());
+    }
+    if !available("gdbus", path) || env::var_os("DBUS_SESSION_BUS_ADDRESS").is_none_or(|v| v.is_empty()) {
+        println!("desktop  portal probe unavailable; requires gdbus and a session D-Bus address");
+        return;
+    }
+    let interfaces = Command::new("gdbus").args([
+        "call", "--session", "--timeout", "2", "--dest", "org.freedesktop.portal.Desktop",
+        "--object-path", "/org/freedesktop/portal/desktop",
+        "--method", "org.freedesktop.DBus.Introspectable.Introspect",
+    ]).output();
+    if let Ok(output) = interfaces && output.status.success() {
+        let xml = String::from_utf8_lossy(&output.stdout);
+        for name in ["OpenURI", "FileChooser", "ScreenCast", "Screenshot", "Settings"] {
+            let state = if xml.contains(&format!("<interface name=\"org.freedesktop.portal.{name}\"")) { "available" } else { "unavailable" };
+            println!("desktop  portal {name}: {state}");
+        }
+    } else {
+        println!("desktop  portal unavailable on the session bus");
+    }
 }
 
 /// Keep the shared lock while inspecting staging paths. A missing lock is normal in a new store.
@@ -108,6 +144,13 @@ pub(super) fn run(paths: &Paths, pkgs: &BTreeMap<String, Pkg>, envs: &[env_pkg::
         if envs.iter().any(|c| !c.has_subids()) {
             findings.issue("no usable subordinate UID/GID ranges", "assign ranges for your account in /etc/subuid and /etc/subgid");
         }
+    }
+    let x11 = env::var_os("DISPLAY").is_some_and(|v| !v.is_empty());
+    let wayland = env::var_os("WAYLAND_DISPLAY").filter(|v| !v.is_empty()).map(|name| {
+        env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).unwrap_or_default().join(name)
+    });
+    if !envs.is_empty() && (x11 || wayland.is_some()) {
+        desktop(&path, x11, wayland.as_deref());
     }
     for (name, pkg) in pkgs {
         tools.extend(match pkg.kind().0 {
@@ -197,6 +240,32 @@ pub(super) fn run(paths: &Paths, pkgs: &BTreeMap<String, Pkg>, envs: &[env_pkg::
         }
         if let Ok(_env_lock) = env_lock {
             let current = home.join("current");
+            let (display, binds, ro_binds) = ctx.desktop_settings();
+            if wayland.is_some() && !x11 && display == "x11" {
+                println!("warning  env {}: display: x11 requires XWayland in this session", ctx.name);
+            }
+            if (x11 || wayland.is_some()) && current.is_dir() &&
+                ["gio", "gdbus"].iter().any(|tool| !env_pkg::Ctx::generation_has_tool(&current, tool))
+            {
+                println!("desktop  env {}: portal opening needs gio and gdbus inside the generation", ctx.name);
+            }
+            for bind in binds.iter().chain(ro_binds) {
+                if !Path::new(bind).exists() {
+                    println!("warning  env {}: configured mount {bind} is unavailable on the host", ctx.name);
+                } else if current.is_dir() && !current.join(bind.trim_start_matches('/')).exists() {
+                    println!("warning  env {}: configured mount {bind} has no mount point in the active generation", ctx.name);
+                }
+            }
+            if let Ok(root) = current.canonicalize() {
+                for bind in ro_binds.iter().filter(|b| Path::new(b).exists()) {
+                    let point = root.join(bind.trim_start_matches('/'));
+                    if point.exists() && (point.canonicalize().ok().as_ref() != Some(&point) ||
+                        if Path::new(bind).is_dir() { !point.is_dir() } else { !point.is_file() })
+                    {
+                        println!("warning  env {}: read-only mount {bind} targets a symlink or has the wrong type", ctx.name);
+                    }
+                }
+            }
             match fs::read_link(&current) {
                 Ok(_) => check_link(&mut findings, &current, &restore),
                 Err(error) if error.kind() == ErrorKind::NotFound => {

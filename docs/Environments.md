@@ -45,6 +45,7 @@ void:          # bootstrapped on the next sync
 | `testcmd` | Commands that must pass before a new generation goes live |
 | `raw` | Commands that run with network capabilities, see Raw mode |
 | `binds` | Host paths to mount inside |
+| `ro_binds` | Host paths to mount read-only at the same absolute paths |
 | `hooks` | Shell commands run inside each build |
 | `elevate` | `doas` or `sudo`, for raw mode when the helper isn't setuid |
 | `display` | `auto` (default: follow the host), `wayland` or `x11`. See Graphical apps |
@@ -89,7 +90,7 @@ Use `grabbit env NAME run -- COMMAND [ARG]...` to select an environment explicit
 - A command is exported when it is in a listed package's file list, or when it is a link in a bin directory that resolves to such a file. That covers update-alternatives links and Metasploit's `msf*` links.
 - A command the host already has in `/usr/bin`, `/bin`, `/usr/sbin` or `/sbin` stays the host's, so inetutils can't replace your `hostname`. The exceptions are a listed package's own name (`hashcat:` exports `hashcat`) and anything under the package's `bin:` (`netcat-openbsd: { bin: [nc] }`). The build log names the commands it left to the host.
 - Exported commands go in `~/.local/share/grabbit/<env>/bin`, and the profile links to them.
-- A `.desktop` file whose program is an exported command is installed as `~/.local/share/applications/grabbit-<env>-*.desktop`, with `Exec` and `Icon` pointing into the environment. For Kali, `kali-menu` (included by the kali module) provides entries for tools that don't ship their own, such as Ghidra.
+- A `.desktop` file whose program is an exported command is installed as `~/.local/share/applications/grabbit-<env>-*.desktop`, with `Exec` and `Icon` pointing into the environment. Each command gets one entry; when several files run the same command, one that menus show wins over a hidden one (`NoDisplay=true`). For Kali, `kali-menu` (included by the kali module) provides entries for tools that don't ship their own, such as Ghidra.
 - `grabbit env NAME search CMD` finds which package provides a command.
 
 ## Background processes
@@ -109,7 +110,7 @@ Each build adds packages that follow the host, only where something that needs t
 
 | When | Added |
 |---|---|
-| Wayland (`display: auto` with `WAYLAND_DISPLAY` set, or `display: wayland`) and Qt is installed | the Qt Wayland plugin: `qt6-wayland`/`qtwayland5` (apt), `qt6-wayland`/`qt5-wayland` (pacman), `qt6-qtwayland`/`qt5-qtwayland` (apk) |
+| Qt is installed and `display` is `auto` or `wayland` | the Qt Wayland plugin: `qt6-wayland`/`qtwayland5` (apt), `qt6-wayland`/`qt5-wayland` (pacman), `qt6-qtwayland`/`qt5-qtwayland` (apk) |
 | The host sets `QT_QPA_PLATFORMTHEME=qt6ct` and Qt 6 is installed | `qt6ct` |
 | An AMD or Intel GPU (`gpu: auto` finds them in `/sys/class/drm`) and the OpenCL loader is installed | `mesa-opencl-icd`/`intel-opencl-icd` (apt), `opencl-mesa`/`intel-compute-runtime` (pacman) |
 | An AMD or Intel GPU and the Vulkan loader is installed | `mesa-vulkan-drivers` (apt, dnf), `vulkan-radeon`/`vulkan-intel` and their `lib32-` twins (pacman), `mesa-vulkan-radeon`/`mesa-vulkan-intel` (xbps), `mesa-vulkan-ati`/`mesa-vulkan-intel` (apk) |
@@ -133,7 +134,25 @@ arch:
 
 Steam depends on "a Vulkan driver", and pacman would pick `nvidia-utils` on its own, whose version never matches your kernel module. grabbit names this machine's driver instead: `vulkan-radeon` (AMD), `vulkan-intel` (Intel), or the tiny `vulkan-nouveau` on NVIDIA, which shows no device beside the proprietary driver the runner mounts. Steam runs each game in its own container (pressure-vessel) inside the environment; that needs unprivileged user namespaces, which the runner already uses.
 
-At run time, `display: x11` sends every GUI through XWayland (it unsets `WAYLAND_DISPLAY` and sets `QT_QPA_PLATFORM=xcb`, `GDK_BACKEND=x11`). Otherwise, on Wayland, Electron and Chromium apps get `ELECTRON_OZONE_PLATFORM_HINT=auto` so they run natively.
+At run time, `display: x11` selects native X11 or XWayland, depending on the session. In `auto`, a stale Wayland socket falls back to X11 when `DISPLAY` is set. In a working Wayland session Electron and Chromium apps get `ELECTRON_OZONE_PLATFORM_HINT=auto` by default. Qt Wayland packages are selected on the next generation build, including when that build runs on X11.
+
+### Opening files and links
+
+In a desktop session, normal environments with a store visible inside the environment get an `xdg-open` wrapper on PATH. With `gdbus` and `gio` inside the environment, it asks the host OpenURI portal to open URLs, files and directories. The host desktop picks the handler. When OpenURI or its client tools are unavailable, the wrapper uses the environment's `xdg-open` or `gio open`. Apps with their own desktop integration may call a portal or opener directly. Run `grabbit doctor` from the desktop session to check the display and advertised portal interfaces, including FileChooser and ScreenCast.
+
+Exported desktop entries use their `Exec` fallback for D-Bus-activatable apps. Desktop actions are kept in their original order when their commands can run inside the environment. An entry that only supports D-Bus activation still needs an executable launcher to be exported.
+
+For files outside your home and the standard shared paths, add the mount explicitly:
+
+```yaml
+arch:
+  ro_binds:
+    - /mnt/photos
+  binds:
+    - /mnt/projects
+```
+
+Make the paths available on the host before building the generation so grabbit can prepare their mount points. In normal mode the examples expose photos read-only and projects read-write. Raw mode uses its own mount handling and has no support for `ro_binds`.
 
 ## The AUR
 

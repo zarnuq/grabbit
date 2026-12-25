@@ -282,3 +282,41 @@ fn an_empty_section_is_bootstrapped() {
     f.manifest("void:\n  packages:\n");
     snap("empty_section", &f, &[&["sync", "--dry-run"], &["sync"]]);
 }
+
+/// Two entries can run one command (remmina's launcher and its hidden URL handler). The menu
+/// needs the visible one, whatever order the directory lists them in.
+#[test]
+fn a_hidden_desktop_entry_never_replaces_a_visible_one() {
+    let f = Fixture::new();
+    f.manifest("arch:\n  packages:\n    demo:\n");
+    let gen_ = "data/grabbit/arch/gens/1";
+    let entry = |dir: &str, file: &str, exec: &str, extra: &str| {
+        f.write(&format!("{gen_}/usr/share/{dir}/{file}.desktop"), &format!("[Desktop Entry]\nType=Application\nName={file}\nExec={exec}\n{extra}"));
+    };
+    for cmd in ["first", "last", "deleted", "handler", "shown", "helper"] {
+        f.executable(&format!("{gen_}/gen.bin/{cmd}"), "#!/bin/sh\n");
+    }
+    f.write(&format!("{gen_}/gen.runtime"), "");
+    symlink("gens/1", f.path("data/grabbit/arch/current")).unwrap();
+    symlink("current/gen.bin", f.path("data/grabbit/arch/bin")).unwrap();
+    entry("applications", "org.first-file", "first -c %U", "NoDisplay=true\n");
+    entry("applications", "org.first", "first %U", "");
+    entry("applications", "org.last", "last %U", "NoDisplay=false\n");
+    entry("applications", "org.last-file", "last -c %U", "NoDisplay=true\n");
+    entry("applications", "deleted-a", "deleted", "Hidden=true\n");
+    entry("applications", "deleted-b", "deleted", "");
+    entry("applications", "deleted-c", "deleted", "Hidden=true\n");
+    // nothing visible runs it: kept, it can be a file or URL handler
+    entry("applications", "handler", "handler %u", "NoDisplay=true\n");
+    // one file name in two directories
+    entry("applications", "same", "shown", "");
+    entry("menu/applications", "same", "helper", "NoDisplay=true\n");
+    let out = f.run(&["env", "arch", "rollback", "1"]);
+    assert!(out.status.success());
+    let apps = f.path("data/applications");
+    let mut names: Vec<_> = fs::read_dir(&apps).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+    names.sort();
+    assert_eq!(names, ["deleted-b", "handler", "org.first", "org.last", "same"].map(|n| format!("grabbit-arch-{n}.desktop")));
+    let same = fs::read_to_string(apps.join("grabbit-arch-same.desktop")).unwrap();
+    assert!(same.contains("/arch/bin/shown\n") && !same.contains("NoDisplay"), "{same}");
+}
