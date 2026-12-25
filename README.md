@@ -5,6 +5,8 @@ A declarative, user-level package manager for tools that live outside your distr
 have, and `grabbit sync` makes the disk match. Nothing needs root, except the optional
 raw-mode helper.
 
+![A terminal: packages.yaml lists three tools, grabbit sync installs them, then nmap from Kali, and grabbit search adds one more](docs/demo.gif)
+
 It installs two kinds of things:
 
 - **Single tools** from GitHub, GitLab, Codeberg or Forgejo releases, npm, PyPI, crates.io,
@@ -109,6 +111,7 @@ src/env_pkg.rs    environments: images, generations, apt/pacman/apk builds, bins
 runner/grabbit-run  the sandbox runner (bash + bwrap), embedded into grabbit at build time
 raw/              grabbit-raw, the setuid raw-mode helper (separate crate)
 docs/             the documentation (published to the wiki by .github/workflows/wiki.yml)
+docs/demo.tape    records docs/demo.gif, the demo above, with vhs
 packages.example.yaml
 examples/         packages.yaml files for different uses: cli-basics, developer, desktop, pentest, verified, distros
 ```
