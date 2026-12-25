@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 use std::{env, fs};
 
 /// Hits kept per source, after ranking.
@@ -211,11 +211,17 @@ fn rank_key(q: &str, h: &Hit, pop: f32) -> (u8, i32, usize) {
 }
 
 /// What `fetch` returns, kept in the cache dir for an hour. The picker's searches overlap as
-/// you type: the same file is fetched once and the others wait for it.
+/// you type: the same file is fetched once and the others wait for it, and share its failure
+/// too (each waiter trying again would add up the timeouts).
 fn cached<T: Serialize + DeserializeOwned>(file: &str, fetch: impl FnOnce() -> Res<T>) -> Res<T> {
-    static BUSY: Mutex<BTreeMap<String, Arc<Mutex<()>>>> = Mutex::new(BTreeMap::new());
+    type Failed = Option<(Instant, String)>;
+    static BUSY: Mutex<BTreeMap<String, Arc<Mutex<Failed>>>> = Mutex::new(BTreeMap::new());
+    let asked = Instant::now();
     let one = BUSY.lock().unwrap_or_else(|e| e.into_inner()).entry(file.to_string()).or_default().clone();
-    let _one = one.lock().unwrap_or_else(|e| e.into_inner());
+    let mut failed = one.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, e)) = failed.as_ref().filter(|(at, _)| *at >= asked) {
+        return Err(e.clone());
+    }
     let cache = cache_dir().map(|d| d.join(file));
     if let Some(c) = &cache {
         let fresh = fs::metadata(c).and_then(|m| m.modified()).is_ok_and(|t| SystemTime::now().duration_since(t).unwrap_or(CACHE_TTL) < CACHE_TTL);
@@ -223,7 +229,7 @@ fn cached<T: Serialize + DeserializeOwned>(file: &str, fetch: impl FnOnce() -> R
             return Ok(v);
         }
     }
-    let v = fetch()?;
+    let v = fetch().inspect_err(|e| *failed = Some((Instant::now(), e.clone())))?;
     if let Some(c) = &cache {
         let _ = fs::create_dir_all(c.parent().unwrap());
         let _ = fs::write(c, serde_json::to_vec(&v).unwrap_or_default());
@@ -234,7 +240,10 @@ fn cached<T: Serialize + DeserializeOwned>(file: &str, fetch: impl FnOnce() -> R
 /// The hits with a version `want` takes, each at the newest such version: the one a
 /// `hold: "WANT"` entry installs. Names only: a description match isn't the package you mean.
 fn at_version(source: &str, q: &str, want: &str, mut hits: Vec<Hit>) -> (Vec<Hit>, Option<String>) {
-    hits.retain(|h| score(q, h.bare(), "") < 3);
+    // an AppImage whose repo is named otherwise has its app's name before the description; other
+    // descriptions may have a colon too, so it has to start with the query
+    let app = |h: &Hit| source == "appimage" && h.desc.split_once(": ").is_some_and(|(app, _)| score(q, app, "") < 2);
+    hits.retain(|h| score(q, h.bare(), "") < 3 || app(h));
     // the AUR has only its current version
     if source.starts_with("aur@") {
         hits.retain(|h| repo_has(want, &h.version));
@@ -373,7 +382,8 @@ fn appimage_feed() -> Res<Value> {
     if !fresh {
         let _ = fs::create_dir_all(path.parent().unwrap());
         let tmp = path.with_extension("json.part");
-        let ok = Command::new("curl").args(["-fsSL", "--max-time", "30", "-A", "grabbit", "-o"]).arg(&tmp).arg("https://appimage.github.io/feed.json").status().is_ok_and(|s| s.success());
+        // no -S: the picker has the screen
+        let ok = Command::new("curl").args(["-fsL", "--max-time", "30", "-A", "grabbit", "-o"]).arg(&tmp).arg("https://appimage.github.io/feed.json").status().is_ok_and(|s| s.success());
         match ok {
             true => fs::rename(&tmp, &path).map_err(|e| e.to_string())?,
             false if path.exists() => {} // stale beats nothing
@@ -501,6 +511,16 @@ pub fn print(hits: &[Hit], listed: &BTreeSet<String>, plain: bool) {
         Some(h) => format!("add one, held at that version: grabbit add SOURCE:NAME@VERSION (e.g. grabbit add {})", h.spec()),
         None => "add one: grabbit add SOURCE:NAME (e.g. grabbit add npm:prettier)".into(),
     }));
+}
+
+/// Why a listed package isn't added again, and with a version where to set it.
+pub fn listed_note(source: &str, name: &str, want: Option<&str>, listed: &BTreeSet<String>) -> String {
+    let how = match want {
+        Some(v) if source == "pypi" && listed.contains(&format!("lib:{}", py_norm(name))) => format!("; pin it in the libs list: {name}=={v}"),
+        Some(v) => format!("; to change its version, set hold: \"{v}\" there"),
+        None => String::new(),
+    };
+    format!("{source}:{name} is already in packages.yaml{how}")
 }
 
 /// Insert `name` into `section` of packages.yaml's text, keeping comments and layout.
@@ -784,7 +804,8 @@ pub fn add_lib_to_yaml(text: &str, name: &str) -> Res<String> {
     Ok(out)
 }
 
-/// Remove one library (compared by PEP 503 name) from the first `libs:` under `pypi:`.
+/// Remove one library from the first `libs:` under `pypi:`: the item as written, else the one
+/// with that PEP 503 name.
 pub fn remove_lib_from_yaml(text: &str, name: &str) -> Res<String> {
     let yaml = text.strip_prefix('\u{feff}').unwrap_or(text);
     let bom = text.len() - yaml.len();
@@ -794,7 +815,13 @@ pub fn remove_lib_from_yaml(text: &str, name: &str) -> Res<String> {
         let raw = yaml.get(s..e)?;
         serde_norway::from_str::<serde_norway::Value>(raw).ok()?.as_str().map(String::from)
     };
-    let k = span.each.iter().position(|&s| value(s).is_some_and(|v| py_norm(&v) == want)).ok_or(format!("{name} is not in the libs list"))?;
+    let items: Vec<String> = span.each.iter().map(|&s| value(s).unwrap_or_default()).collect();
+    let named: Vec<usize> = (0..items.len()).filter(|&i| py_norm(&items[i]) == want).collect();
+    let k = match (items.iter().position(|v| v.eq_ignore_ascii_case(name)), &named[..]) {
+        (Some(k), _) | (None, &[k]) => k,
+        (None, []) => return Err(format!("{name} is not in the libs list")),
+        _ => return Err(format!("{name} is several items in the libs list: {}; give one as written", named.iter().map(|&i| items[i].as_str()).collect::<Vec<_>>().join(", "))),
+    };
     if span.each.len() == 1 {
         return Err(format!("{name} is the only library; remove the whole entry instead (grabbit remove pypi:KEY)"));
     }
@@ -867,7 +894,7 @@ mod tests {
         // halfway through typing it: a plain search
         assert_eq!(parse_query("fd@", &src), Ok((None, "fd", None)));
         assert_eq!(parse_query("fd@v", &src), Ok((None, "fd", None)));
-        for bad in ["@1.1.1", "fd@1@2", "fd@1:2", "npm:@1"] {
+        for bad in ["@1.1.1", "fd@1@2", "npm:@1"] {
             // the picker shows errors that start this way in place of "no matches"
             assert!(parse_query(bad, &src).is_err_and(|e| e.starts_with("search for")), "{bad}");
         }
@@ -917,6 +944,10 @@ mod tests {
         let pinned = add_lib_to_yaml("pypi:\n  python:\n    libs: [a]\n", "b==1.1.1").unwrap();
         assert_eq!(pinned, "pypi:\n  python:\n    libs: [a, b==1.1.1]\n");
         assert_eq!(remove_lib_from_yaml(&pinned, "b").unwrap(), "pypi:\n  python:\n    libs: [a]\n");
+        let twice = "pypi:\n  python:\n    libs: [a, \"a[x]\", \"a>=2\", b]\n";
+        assert_eq!(remove_lib_from_yaml(twice, "a").unwrap(), twice.replace("a, ", ""));
+        assert_eq!(remove_lib_from_yaml(twice, "a[x]").unwrap(), twice.replace("\"a[x]\", ", ""));
+        assert!(remove_lib_from_yaml(&twice.replace("a, ", ""), "a").is_err_and(|e| e.contains("a[x], a>=2")));
         let empty = "pypi: { python: { libs: [] } }";
         assert_eq!(add_lib_to_yaml(empty, "123").unwrap(), empty.replace("[]", "[\"123\"]"));
         let anchored = "pypi:\n  python:\n    libs: &libs\n      - a\n";

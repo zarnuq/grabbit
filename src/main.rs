@@ -376,11 +376,16 @@ fn cli() -> Res<()> {
             return Err(help::usage_error("give one SOURCE:NAME, as grabbit search shows it", "grabbit add <SOURCE:NAME>"));
         };
         let (section, name) = spec.split_once(':').ok_or_else(|| help::usage_error(&format!("'{spec}' is not SOURCE:NAME"), "grabbit add <SOURCE:NAME>"))?;
-        let (name, want) = search::split_version(name)?;
+        let is_env = envs.contains_key(section);
+        let (name, want) = match name.rsplit_once('@') {
+            // a pacman package may have an @ in its name; before a number it is a version
+            Some((_, v)) if is_env && !v.trim_start_matches('v').starts_with(|c: char| c.is_ascii_digit()) => (name, None),
+            _ => search::split_version(name)?,
+        };
         if section == "lib" {
             return add_lib(&paths, name, want, &plain_pkgs_and_envs(&env_pkgs, &plain), guard);
         }
-        if let Some(v) = want.filter(|_| section == "flathub" || envs.contains_key(section)) {
+        if let Some(v) = want.filter(|_| section == "flathub" || is_env) {
             return Err(format!("{section} only has the version it publishes now; leave off @{v}"));
         }
         let appimage = section == "appimage";
@@ -391,7 +396,6 @@ fn cli() -> Res<()> {
         if appimage && !(repo_ok && name.chars().all(|c| c.is_ascii_alphanumeric() || "._-/".contains(c))) {
             return Err(help::usage_error(&format!("'{name}' is not OWNER/REPO"), "grabbit add appimage:<OWNER/REPO>"));
         }
-        let is_env = envs.contains_key(section);
         if !is_env && !SOURCES.contains(&section) {
             let all: Vec<&str> = SOURCES.iter().copied().chain(["lib"]).chain(envs.keys().map(String::as_str)).collect();
             return Err(format!("unknown source '{section}' [possible values: {}]", all.join(", ")));
@@ -399,9 +403,13 @@ fn cli() -> Res<()> {
         if name.is_empty() || name.chars().any(|c| c.is_whitespace() || "\"'#:{}[],&*!|>%`".contains(c)) {
             return Err(format!("'{name}' is not a package name"));
         }
-        if pkgs_listed(&plain_pkgs_and_envs(&env_pkgs, &plain)).contains(&format!("{section}:{name}").to_lowercase()) {
-            let hint = want.map(|v| format!("; to change its version, set hold: \"{v}\" there")).unwrap_or_default();
-            return Err(format!("{section}:{name} is already in packages.yaml{hint}"));
+        let listed = pkgs_listed(&plain_pkgs_and_envs(&env_pkgs, &plain));
+        if listed.contains(&format!("{section}:{name}").to_lowercase()) {
+            return Err(search::listed_note(section, name, want, &listed));
+        }
+        if let Some(v) = want {
+            source_id_ok(section, name)?;
+            version_at(&format!("{section}:{name}"), v)?;
         }
         let text = fs::read_to_string(&paths.config).map_err(|e| format!("{}: {e}", paths.config.display()))?;
         let new = match appimage {
@@ -694,8 +702,14 @@ fn pkgs_listed(pkgs: &[&Pkg]) -> std::collections::BTreeSet<String> {
     out
 }
 
-/// `grabbit add lib:NAME[@VERSION]`: into the shared venv's libs list (`NAME==VERSION`, exactly
-/// that one), then sync (which re-resolves it).
+/// The version `SOURCE:NAME@WANT` installs, so `add` fails before it writes one nobody published.
+fn version_at(src: &str, want: &str) -> Res<String> {
+    let list = versions(&Pkg { src: src.into(), ..Default::default() })?;
+    newest_held(want, list.iter().map(String::as_str)).map(String::from).ok_or(format!("{src} has no version {want} (grabbit versions {src} lists them)"))
+}
+
+/// `grabbit add lib:NAME[@VERSION]`: into the shared venv's libs list (pinned, `NAME==1.2.3`),
+/// then sync (which re-resolves it).
 fn add_lib(paths: &Paths, name: &str, want: Option<&str>, pkgs: &[&Pkg], guard: Option<fs::File>) -> Res<()> {
     let usage = "grabbit add lib:<NAME>";
     if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c)) {
@@ -706,7 +720,11 @@ fn add_lib(paths: &Paths, name: &str, want: Option<&str>, pkgs: &[&Pkg], guard: 
         return Err(format!("{name} is already in the libs list"));
     }
     let text = fs::read_to_string(&paths.config).map_err(|e| format!("{}: {e}", paths.config.display()))?;
-    let new = search::add_lib_to_yaml(&text, &want.map_or(name.to_string(), |v| format!("{name}=={v}")))?;
+    let item = match want {
+        Some(v) => format!("{name}=={}", version_at(&format!("pypi:{name}"), v)?),
+        None => name.to_string(),
+    };
+    let new = search::add_lib_to_yaml(&text, &item)?;
     save_added(paths, name, &new, guard, |p| {
         p.values().flat_map(|p| p.libs.iter().flatten()).any(|lib| search::py_norm(lib) == normalized)
     })
@@ -743,12 +761,12 @@ fn remove(paths: &Paths, spec: &str, plain: &BTreeMap<String, Pkg>, env_pkgs: &B
     let text = fs::read_to_string(&paths.config).map_err(|e| format!("{}: {e}", paths.config.display()))?;
     if let Some(lib) = spec.strip_prefix("lib:") {
         let new = search::remove_lib_from_yaml(&text, lib)?;
-        let norm = search::py_norm(lib);
+        // a name can be there more than once (x and x[extra], or one per python_version)
+        let libs = |p: &BTreeMap<String, Pkg>| p.values().flat_map(|p| p.libs.iter().flatten()).count();
+        let before = libs(plain);
         let msg = format!("removed {lib} from the libs list in");
         let fail = format!("removing {lib} didn't take in packages.yaml");
-        return save_edit(paths, (&msg, &fail), &new, guard, |p| {
-            !p.values().flat_map(|p| p.libs.iter().flatten()).any(|l| search::py_norm(l) == norm)
-        });
+        return save_edit(paths, (&msg, &fail), &new, guard, |p| libs(p) + 1 == before);
     }
     let q = spec.to_lowercase();
     let hits: Vec<(&String, &Pkg, bool)> = plain
@@ -1498,7 +1516,7 @@ fn resolve(p: &Pkg) -> Res<Lock> {
             lock(version, Some(url), None)
         }
         (kind, repo) if FORGES.contains(&kind) || kind == "appimage" => {
-            let rel = release(kind, repo, prefix)?;
+            let rel = release(p, prefix)?;
             let tag = text(&rel["tag_name"], "release tag")?;
             if p.build.is_some() {
                 let url = match kind {
@@ -1615,8 +1633,8 @@ fn cargo_versions(v: &Value) -> Vec<String> {
     v["versions"].as_array().into_iter().flatten().filter(|x| x["yanked"] != true).filter_map(|x| x["num"].as_str().map(String::from)).collect()
 }
 
-/// A crate's unyanked versions from the index cargo itself reads: a CDN without the API's one
-/// request a second, which the picker's lookups would break.
+/// A crate's unyanked versions from the index cargo itself reads, for search: a CDN without the
+/// API's one request a second. Unlike the API it needs the crate's own - and _, which hits have.
 fn crate_index(name: &str) -> Res<Vec<String>> {
     let n = name.to_lowercase();
     if n.is_empty() || !n.chars().all(|c| c.is_ascii_alphanumeric() || "_-".contains(c)) {
@@ -1673,12 +1691,14 @@ fn versions(p: &Pkg) -> Res<Vec<String>> {
         _ if p.libs.is_some() => return Err("a libs entry is versioned by its list; pin versions inside it".into()),
         // already newest first, by date: tags (rust-v1.2, GE-Proton10-3) needn't sort as versions
         (kind, id) if FORGES.contains(&kind) || kind == "appimage" => {
-            let (list, pre) = releases(kind, id)?;
+            let (mut list, pre) = releases(kind, id)?;
+            list.retain(|r| installable(p, r));
             return Ok(release_tags(&list, pre));
         }
         ("npm", name) => npm_versions(name)?,
         ("pypi", name) => pypi_versions(&json(&format!("https://pypi.org/pypi/{name}/json"))?),
-        ("cargo", name) => crate_index(name)?,
+        ("cargo", name) if SEARCHING.load(std::sync::atomic::Ordering::Relaxed) => crate_index(name)?,
+        ("cargo", name) => cargo_versions(&json(&format!("https://crates.io/api/v1/crates/{name}"))?),
         ("go", path) => go_versions(go_module(path)?.0)?,
         ("gem", name) => gem_versions(name)?,
         ("flathub", _) => return Err("Flathub keeps only the current build; see `flatpak remote-info --log --user flathub ID`".into()),
@@ -1840,8 +1860,10 @@ fn checksum_for(body: &str, asset: &str) -> Option<String> {
 
 /// A forge release in GitHub's shape (`tag_name`, `assets[].name`, `.browser_download_url`,
 /// `.digest`, plus `tarball_url`): the latest, or with a hold prefix the newest it takes.
-fn release(kind: &str, id: &str, prefix: Option<&str>) -> Res<Value> {
-    let newest = |(list, pre): (Vec<Value>, &str)| -> Res<Value> {
+fn release(p: &Pkg, prefix: Option<&str>) -> Res<Value> {
+    let (kind, id) = p.kind();
+    let newest = |(mut list, pre): (Vec<Value>, &str)| -> Res<Value> {
+        list.retain(|r| installable(p, r));
         let x = prefix.unwrap_or_default();
         let tags = release_tags(&list, pre);
         let tag = newest_held(x, tags.iter().map(String::as_str)).ok_or(format!("no release of {id} matches hold \"{x}\""))?;
@@ -1855,6 +1877,17 @@ fn release(kind: &str, id: &str, prefix: Option<&str>) -> Res<Value> {
         }
         ("gitlab", None) => releases(kind, id)?.0.into_iter().find(|r| r["upcoming"] != true).ok_or(format!("{id} has no releases")),
         _ => newest(releases(kind, id)?),
+    }
+}
+
+/// Whether an appimage: release has the file its entry would install (some publish only an
+/// update package). Other kinds say so when they resolve.
+fn installable(p: &Pkg, release: &Value) -> bool {
+    let assets = release["assets"].as_array().map_or(&[][..], Vec::as_slice);
+    match &p.asset {
+        _ if p.kind().0 != "appimage" => true,
+        Some(want) => assets.iter().any(|a| a["name"].as_str().is_some_and(|n| n.ends_with(want.as_str()))),
+        None => pick_appimage(assets).is_some(),
     }
 }
 
@@ -3070,6 +3103,16 @@ mod tests {
             proptest::prop_assert_eq!(glob_path(&d, "lib/plain/site"), d.join("lib/plain/site"));
             let _ = fs::remove_dir_all(&d);
         }
+    }
+
+    #[test]
+    fn appimage_releases_need_an_appimage() {
+        let r = |names: &[&str]| serde_json::json!({ "assets": names.iter().map(|n| serde_json::json!({ "name": n })).collect::<Vec<_>>() });
+        let p = Pkg { src: "appimage:a/b".into(), ..Default::default() };
+        assert!(installable(&p, &r(&["b.asar.gz", "B-1.13.7.AppImage"])));
+        assert!(!installable(&p, &r(&["b.asar.gz"])));
+        assert!(!installable(&Pkg { asset: Some("x86.AppImage".into()), ..p }, &r(&["B-1.13.7.AppImage"])));
+        assert!(installable(&Pkg { src: "github:a/b".into(), ..Default::default() }, &r(&["b.asar.gz"])));
     }
 
     #[test]

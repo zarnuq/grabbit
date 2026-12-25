@@ -32,11 +32,11 @@ pub const TOP: &[Cmd] = &[
         ..cmd("env", "<NAME> <COMMAND>", "Manage a distro environment (Kali, Arch, ...) and its generations")
     },
     Cmd {
-        args: &[("[QUERY]", "A package name or part of one; SOURCE:QUERY searches one source (npm, cargo, pypi, appimage, flathub, aur or an environment) [default: open the picker]")],
+        args: &[("[QUERY]", "A package name or part of one; SOURCE:QUERY searches one source (npm, cargo, pypi, appimage, flathub, aur or an environment); NAME@VERSION finds only that version [default: open the picker]")],
         opts: &[("--plain", "Tab-separated SOURCE:NAME, version and description per line"), HELP],
         ..cmd("search", "[OPTIONS] [QUERY]", "Search npm, PyPI, crates.io, the AUR and every environment's repos")
     },
-    Cmd { args: &[("<SOURCE:NAME>", "As grabbit search shows it, e.g. npm:prettier or arch:aur/termius; lib:NAME adds a Python library to the pypi libs list; appimage:OWNER/REPO adds a GitHub AppImage; flathub:APP.ID adds a Flathub app")], ..cmd("add", "<SOURCE:NAME>", "Add a package to packages.yaml, then sync") },
+    Cmd { args: &[("<SOURCE:NAME>", "As grabbit search shows it, e.g. npm:prettier or arch:aur/termius; SOURCE:NAME@VERSION holds it at that version; lib:NAME adds a Python library to the pypi libs list; appimage:OWNER/REPO adds a GitHub AppImage; flathub:APP.ID adds a Flathub app")], ..cmd("add", "<SOURCE:NAME>", "Add a package to packages.yaml, then sync") },
     Cmd {
         args: &[("<SOURCE:NAME>", "The section and id (npm:prettier, kali:nmap), or the packages.yaml key; lib:NAME removes a Python library from the libs list")],
         ..cmd("remove", "<SOURCE:NAME>", "Remove a package from packages.yaml, then sync")

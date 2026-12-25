@@ -5,8 +5,8 @@ grabbit update [PACKAGE]...   move to the newest upstream versions, then sync (a
 grabbit check [--notify]      list packages with a newer upstream version
 grabbit doctor                check local dependencies, links, staging paths, and environment setup
 grabbit why COMMAND           show which package or environment provides a command
-grabbit search [QUERY]        search every source; no query opens the picker
-grabbit add SOURCE:NAME       add a package to packages.yaml (keeps comments), then sync
+grabbit search [QUERY]        search every source; no query opens the picker; NAME@VERSION finds one version
+grabbit add SOURCE:NAME       add a package to packages.yaml (keeps comments), then sync; SOURCE:NAME@VERSION holds it there
 grabbit remove SOURCE:NAME    remove a package from packages.yaml (keeps comments), then sync
 grabbit list                  list packages.yaml's packages, their sources and installed versions
 grabbit info NAME             one package's source, hold, locked version, hash, store dir, commands and dest

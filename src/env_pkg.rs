@@ -1675,20 +1675,24 @@ fi"#;
                 v
             }
         };
-        hits.sort_by_key(|(n, _, d)| (crate::search::score(q, n, d), n.len(), n.clone()));
+        // apk and dnf list every version they know and install the newest; pacman and xbps take
+        // the first repo that has the package, the order they print
+        let newest = matches!(self.env.backend.as_str(), "apk" | "dnf");
+        hits.sort_by_key(|(n, v, d)| (crate::search::score(q, n, d), n.len(), n.clone(), newest.then(|| std::cmp::Reverse(crate::version_key(v)))));
+        hits.dedup_by(|a, b| a.0 == b.0);
         match want {
             // cut below, once the versions are known
             Some(_) => hits.retain(|h| crate::search::score(q, &h.0, "") < 3),
-            None => {
-                hits.dedup_by(|a, b| a.0 == b.0); // apk -d lists every version it knows
-                hits.truncate(crate::search::PER_SOURCE);
-            }
+            None => hits.truncate(crate::search::PER_SOURCE),
         }
         if self.apt() && !hits.is_empty() {
-            let mut c = self.runner(false, &d);
-            self.share_dirs(&mut c);
-            let names: Vec<&str> = hits.iter().map(|h| h.0.as_str()).collect();
-            let pol = output(c.args(["apt-cache", "policy", "--"]).args(&names));
+            let mut pol = String::new();
+            // bwrap takes at most 9000 arguments
+            for some in hits.chunks(4000) {
+                let mut c = self.runner(false, &d);
+                self.share_dirs(&mut c);
+                pol += &output(c.args(["apt-cache", "policy", "--"]).args(some.iter().map(|h| &h.0)));
+            }
             let mut cand: BTreeMap<&str, &str> = BTreeMap::new();
             let mut cur_name = "";
             for l in pol.lines() {
@@ -1704,7 +1708,6 @@ fi"#;
         }
         if let Some(w) = want {
             hits.retain(|h| crate::search::repo_has(w, &h.1));
-            hits.dedup_by(|a, b| a.0 == b.0);
             hits.truncate(crate::search::PER_SOURCE);
         }
         Ok(hits)

@@ -142,7 +142,13 @@ install -m755 target/release/grabbit ~/.local/bin/grabbit   # clippy and test do
   a name-match tier; environment hits get `distro_pop` (pkgstats top 10,000 for pacman, absent = 0.3%;
   popcon `by_inst.gz` for apt, minus its Total row; cached a day as `popularity-BACKEND.json`)
   through `share(pct)`; `rank_pop` defaults the rest (Alpine, unknown) to 0.8. Popcon is Debian's,
-  so Kali-only tools score near zero. `sync` warns when two plain packages link one command. The picker is
+  so Kali-only tools score near zero. `NAME@VERSION` (`parse_query`, `split_version`; chars from
+  `hold_prefix`): `at_version` checks each name match's list from `versions` with `newest_held`,
+  so the row shows what the hold installs, and sets `Hit.at`, which `spec()` appends for `add`;
+  environments and the AUR compare their current version (`repo_has`) and are never held.
+  `installable` leaves out releases without an AppImage, there and in `resolve`. `cached` keeps
+  one fetch (or failure) per file across overlapping searches; `SEARCHING` keeps curl quiet
+  under the picker and reads crate versions from the index instead of the API. `sync` warns when two plain packages link one command. The picker is
   `src/tui.rs` (ratatui, crossterm only): 200 ms debounce, each search on a scoped thread,
   stale results dropped by sequence number; it calls `process::exit` inside the scope so
   quitting never waits on a running curl, and Enter runs `grabbit add` as a child. `add lib:NAME` (`add_lib` in main.rs, `add_lib_to_yaml`) appends to

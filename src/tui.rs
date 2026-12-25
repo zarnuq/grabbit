@@ -124,10 +124,7 @@ impl State<'_> {
             KeyCode::Enter if self.busy() => {}
             KeyCode::Char('l') if ctrl && self.busy() => {}
             KeyCode::Enter => match self.table.selected().and_then(|i| self.hits.get(i)) {
-                Some(h) if self.listed.contains(&h.key()) => {
-                    let hint = h.at.as_ref().map(|v| format!("; set hold: \"{v}\" there")).unwrap_or_default();
-                    self.note = format!("{} is already in packages.yaml{hint}", h.key());
-                }
+                Some(h) if self.listed.contains(&h.key()) => self.note = search::listed_note(&h.source, &h.name, h.at.as_deref(), self.listed),
                 Some(h) => return Act::Add(h.spec()),
                 None => {}
             },
@@ -198,7 +195,7 @@ impl State<'_> {
         let pypi = row.is_some_and(|h| h.source == "pypi");
         let add = match row {
             Some(Hit { at: Some(v), .. }) => format!("add, held at {v}  "),
-            Some(_) if self.query.contains('@') => "add (not held: follows its repo)  ".into(),
+            Some(_) if search::parse_query(&self.query, &self.sources).is_ok_and(|(_, _, want)| want.is_some()) => "add (not held: follows its repo)  ".into(),
             _ => "add  ".into(),
         };
         let keys = Line::from(vec![

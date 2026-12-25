@@ -188,6 +188,25 @@ fn list_and_info_show_sources_holds_and_versions() {
 }
 
 #[test]
+fn add_checks_the_version_before_writing() {
+    let f = Fixture::new();
+    f.executable("commands/curl", "#!/bin/sh\nprintf '{\"versions\":{\"3.8.1\":{},\"3.9.4\":{}}}'\n");
+    let config = "# mine\nnpm:\n  semver:\npypi:\n  python: { libs: [rich] }\nalpine:\n  packages: {jq: null}\n";
+    f.manifest(config);
+    snap("add_version", &f, &[
+        &["add", "npm:prettier@4"],
+        &["add", "npm:prettier@latest"],
+        &["add", "npm:prettier@"],
+        &["add", "npm:prettier@1 }"],
+        &["add", "npm:semver@7.5"],
+        &["add", "pypi:rich@13"],
+        &["add", "alpine:nmap@7.9"],
+        &["add", "flathub:org.gimp.GIMP@3"],
+    ]);
+    assert_eq!(fs::read_to_string(f.path("config/grabbit/packages.yaml")).unwrap(), config);
+}
+
+#[test]
 fn remove_edits_packages_yaml_and_syncs() {
     let f = Fixture::new();
     f.install("keep", "1", "keep");

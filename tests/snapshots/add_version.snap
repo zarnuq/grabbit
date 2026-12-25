@@ -1,0 +1,74 @@
+---
+source: tests/cli.rs
+expression: "text.join(\"\\n\\n\")"
+---
+$ grabbit add npm:prettier@4
+exit: 1
+--- stderr
+error: npm:prettier has no version 4 (grabbit versions npm:prettier lists them)
+--- store
+.lock
+bin/
+
+
+$ grabbit add npm:prettier@latest
+exit: 1
+--- stderr
+error: npm:prettier has no version latest (grabbit versions npm:prettier lists them)
+--- store
+.lock
+bin/
+
+
+$ grabbit add npm:prettier@
+exit: 1
+--- stderr
+error: "" is not a version
+--- store
+.lock
+bin/
+
+
+$ grabbit add npm:prettier@1 }
+exit: 1
+--- stderr
+error: "1 }" is not a version
+--- store
+.lock
+bin/
+
+
+$ grabbit add npm:semver@7.5
+exit: 1
+--- stderr
+error: npm:semver is already in packages.yaml; to change its version, set hold: "7.5" there
+--- store
+.lock
+bin/
+
+
+$ grabbit add pypi:rich@13
+exit: 1
+--- stderr
+error: pypi:rich is already in packages.yaml; pin it in the libs list: rich==13
+--- store
+.lock
+bin/
+
+
+$ grabbit add alpine:nmap@7.9
+exit: 1
+--- stderr
+error: alpine only has the version it publishes now; leave off @7.9
+--- store
+.lock
+bin/
+
+
+$ grabbit add flathub:org.gimp.GIMP@3
+exit: 1
+--- stderr
+error: flathub only has the version it publishes now; leave off @3
+--- store
+.lock
+bin/

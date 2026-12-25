@@ -143,7 +143,7 @@ pypi:
   python: { libs: [impacket, pwntools, requests] }
 ```
 
-One venv holds every library in the list, resolved together by pip and pinned in the lock. `python`, `python3`, `pip` and the libraries' own scripts go on `PATH`, so `import pwn` just works. `grabbit add lib:NAME` appends to the list. Editing the list re-resolves it on the next sync.
+One venv holds every library in the list, resolved together by pip and pinned in the lock. `python`, `python3`, `pip` and the libraries' own scripts go on `PATH`, so `import pwn` just works. `grabbit add lib:NAME` appends to the list, and `lib:NAME@VERSION` pins it there (`NAME==1.2.3`). Editing the list re-resolves it on the next sync.
 
 ### Feeds
 
