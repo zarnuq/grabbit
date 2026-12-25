@@ -1621,8 +1621,9 @@ fi"#;
     }
 
     /// Packages in this environment's repos whose name or description matches q, best first:
-    /// (name, version, description). Reads the cached package lists; no network.
-    pub fn search_pkgs(&self, q: &str) -> Res<Vec<(String, String, String)>> {
+    /// (name, version, description). Reads the cached package lists; no network. With `want`,
+    /// only names that match and whose version it takes.
+    pub fn search_pkgs(&self, q: &str, want: Option<&str>) -> Res<Vec<(String, String, String)>> {
         let cur = self.current().ok_or(format!("not built yet (for search only: grabbit env {} bootstrap)", self.name))?;
         let d = self.gen_dir(cur);
         let mut c = self.runner(false, &d);
@@ -1675,8 +1676,14 @@ fi"#;
             }
         };
         hits.sort_by_key(|(n, _, d)| (crate::search::score(q, n, d), n.len(), n.clone()));
-        hits.dedup_by(|a, b| a.0 == b.0); // apk -d lists every version it knows
-        hits.truncate(crate::search::PER_SOURCE);
+        match want {
+            // cut below, once the versions are known
+            Some(_) => hits.retain(|h| crate::search::score(q, &h.0, "") < 3),
+            None => {
+                hits.dedup_by(|a, b| a.0 == b.0); // apk -d lists every version it knows
+                hits.truncate(crate::search::PER_SOURCE);
+            }
+        }
         if self.apt() && !hits.is_empty() {
             let mut c = self.runner(false, &d);
             self.share_dirs(&mut c);
@@ -1694,6 +1701,11 @@ fi"#;
             for h in &mut hits {
                 h.1 = cand.get(h.0.as_str()).unwrap_or(&"").to_string();
             }
+        }
+        if let Some(w) = want {
+            hits.retain(|h| crate::search::repo_has(w, &h.1));
+            hits.dedup_by(|a, b| a.0 == b.0);
+            hits.truncate(crate::search::PER_SOURCE);
         }
         Ok(hits)
     }
@@ -1755,7 +1767,7 @@ fi"#;
         }
         if self.env.backend == "xbps" {
             // xbps-query -Ro reads every package's remote file list: minutes per query
-            let hits = self.search_pkgs(q)?;
+            let hits = self.search_pkgs(q, None)?;
             if hits.is_empty() {
                 return Err(format!("no package in the {} repositories is named like {q}", self.name));
             }

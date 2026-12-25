@@ -4,11 +4,13 @@
 //! need picking by hand.
 
 use crate::{Res, env_pkg, ui};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 use std::{env, fs};
 
@@ -27,11 +29,15 @@ pub struct Hit {
     /// 0..1 on a log scale, where the index reports one (npm, crates.io, the AUR)
     #[serde(default)]
     pub pop: Option<f32>,
+    /// the version asked for (NAME@VERSION), where adding it can hold it there
+    #[serde(skip)]
+    pub at: Option<String>,
 }
 
 impl Hit {
+    /// what `grabbit add` takes
     pub fn spec(&self) -> String {
-        format!("{}:{}", self.source, self.name)
+        format!("{}:{}{}", self.source, self.name, self.at.as_ref().map(|v| format!("@{v}")).unwrap_or_default())
     }
     /// as packages.yaml's listed set has it (the name lowercased; Flathub ids aren't)
     pub fn key(&self) -> String {
@@ -138,8 +144,11 @@ pub fn sources(envs: &[env_pkg::Ctx]) -> Vec<String> {
     v
 }
 
-/// `SOURCE:QUERY` or `QUERY` -> (source, query), both checked.
-pub fn parse_query<'a>(input: &'a str, sources: &[String]) -> Res<(Option<&'a str>, &'a str)> {
+/// A query's parts: the one source to ask, the name, the version.
+type Query<'a> = (Option<&'a str>, &'a str, Option<&'a str>);
+
+/// `[SOURCE:]NAME[@VERSION]` -> (source, name, version), all checked.
+pub fn parse_query<'a>(input: &'a str, sources: &[String]) -> Res<Query<'a>> {
     let (only, q) = match input.split_once(':') {
         Some((o, q)) => (Some(o), q),
         None => (None, input),
@@ -147,8 +156,30 @@ pub fn parse_query<'a>(input: &'a str, sources: &[String]) -> Res<(Option<&'a st
     if let Some(o) = only.filter(|o| !sources.iter().any(|s| s == o)) {
         return Err(format!("unknown source '{o}' [possible values: {}]", sources.join(", ")));
     }
+    let (q, want) = match q.split_once('@') {
+        Some(("", _)) => return Err("search for a name before the version: NAME@VERSION".into()),
+        // still typing the version
+        Some((q, "" | "v")) => (q, None),
+        Some((q, v)) => (q, Some(crate::hold_prefix(v).ok_or(format!("search for NAME@VERSION: {v:?} is not a version"))?)),
+        None => (q, None),
+    };
     valid_query(q)?;
-    Ok((only, q))
+    Ok((only, q, want))
+}
+
+/// `NAME[@VERSION]`, as `grabbit add` takes it. An npm scope's leading @ is part of the name.
+pub fn split_version(name: &str) -> Res<(&str, Option<&str>)> {
+    match name.rsplit_once('@').filter(|(n, _)| !n.is_empty()) {
+        Some((n, v)) => Ok((n, Some(crate::hold_prefix(v).ok_or(format!("{v:?} is not a version"))?))),
+        None => Ok((name, None)),
+    }
+}
+
+/// Whether `want` takes a distro's version, as a hold prefix would: without the epoch (`1:`),
+/// and with xbps's `_1` revision as a part of its own.
+pub fn repo_has(want: &str, version: &str) -> bool {
+    let v = version.split_once(':').map_or(version, |(_, v)| v);
+    crate::hold_matches(&want.replace('_', "-"), &v.replace('_', "-"))
 }
 
 pub fn valid_query(q: &str) -> Res<()> {
@@ -171,7 +202,7 @@ fn s(v: &Value) -> String {
 }
 
 fn hit(source: &str, name: String, version: String, desc: String) -> Hit {
-    Hit { source: source.into(), name, version, desc: desc.split_whitespace().collect::<Vec<_>>().join(" "), pop: None }
+    Hit { source: source.into(), name, version, desc: desc.split_whitespace().collect::<Vec<_>>().join(" "), pop: None, at: None }
 }
 
 /// Best first: name match, then popularity, then shorter names.
@@ -179,15 +210,67 @@ fn rank_key(q: &str, h: &Hit, pop: f32) -> (u8, i32, usize) {
     (score(q, h.bare(), &h.desc).min(score(q, &h.name, &h.desc)), -(pop * 1000.0) as i32, h.bare().len())
 }
 
-/// A remote index, cached for an hour per query.
-fn remote(source: &str, q: &str) -> Res<Vec<Hit>> {
-    let cache = cache_dir().map(|d| d.join(format!("{source}-{q}.v2.json")));
+/// What `fetch` returns, kept in the cache dir for an hour. The picker's searches overlap as
+/// you type: the same file is fetched once and the others wait for it.
+fn cached<T: Serialize + DeserializeOwned>(file: &str, fetch: impl FnOnce() -> Res<T>) -> Res<T> {
+    static BUSY: Mutex<BTreeMap<String, Arc<Mutex<()>>>> = Mutex::new(BTreeMap::new());
+    let one = BUSY.lock().unwrap_or_else(|e| e.into_inner()).entry(file.to_string()).or_default().clone();
+    let _one = one.lock().unwrap_or_else(|e| e.into_inner());
+    let cache = cache_dir().map(|d| d.join(file));
     if let Some(c) = &cache {
         let fresh = fs::metadata(c).and_then(|m| m.modified()).is_ok_and(|t| SystemTime::now().duration_since(t).unwrap_or(CACHE_TTL) < CACHE_TTL);
-        if let Some(hits) = fresh.then(|| fs::read(c).ok()).flatten().and_then(|b| serde_json::from_slice(&b).ok()) {
-            return Ok(hits);
+        if let Some(v) = fresh.then(|| fs::read(c).ok()).flatten().and_then(|b| serde_json::from_slice(&b).ok()) {
+            return Ok(v);
         }
     }
+    let v = fetch()?;
+    if let Some(c) = &cache {
+        let _ = fs::create_dir_all(c.parent().unwrap());
+        let _ = fs::write(c, serde_json::to_vec(&v).unwrap_or_default());
+    }
+    Ok(v)
+}
+
+/// The hits with a version `want` takes, each at the newest such version: the one a
+/// `hold: "WANT"` entry installs. Names only: a description match isn't the package you mean.
+fn at_version(source: &str, q: &str, want: &str, mut hits: Vec<Hit>) -> (Vec<Hit>, Option<String>) {
+    hits.retain(|h| score(q, h.bare(), "") < 3);
+    // the AUR has only its current version
+    if source.starts_with("aur@") {
+        hits.retain(|h| repo_has(want, &h.version));
+        hits.truncate(PER_SOURCE);
+        return (hits, None);
+    }
+    // zq: GitHub allows 60 lookups an hour without a GITHUB_TOKEN, so only the best 5 AppImages
+    // are checked; an older version of the sixth needs a longer name
+    hits.truncate(if source == "appimage" { 5 } else { PER_SOURCE });
+    let list = |name: &str| {
+        let src = format!("{source}:{name}");
+        cached(&format!("versions-{source}-{}.json", name.replace('/', "%")), || crate::versions(&crate::Pkg { src, ..Default::default() }))
+    };
+    let lists: Vec<Res<Vec<String>>> = std::thread::scope(|sc| {
+        let list = &list;
+        let t: Vec<_> = hits.iter().map(|h| sc.spawn(move || list(&h.name))).collect();
+        t.into_iter().map(|t| t.join().unwrap_or_else(|_| Err("panicked".into()))).collect()
+    });
+    let mut out = Vec::new();
+    let mut failed = Vec::new();
+    for (h, l) in hits.into_iter().zip(lists) {
+        match l {
+            Ok(l) => out.extend(crate::newest_held(want, l.iter().map(String::as_str)).map(|v| Hit { version: v.into(), at: Some(want.into()), ..h })),
+            Err(_) => failed.push(h.name),
+        }
+    }
+    let why = if source == "appimage" { " (GitHub's hourly limit? GITHUB_TOKEN raises it)" } else { "" };
+    (out, (!failed.is_empty()).then(|| format!("no version list for {}{why}", failed.join(", "))))
+}
+
+/// A remote index's hits, best first, cached for an hour per query.
+fn remote(source: &str, q: &str) -> Res<Vec<Hit>> {
+    cached(&format!("{source}-{q}.v3.json"), || fetch_remote(source, q))
+}
+
+fn fetch_remote(source: &str, q: &str) -> Res<Vec<Hit>> {
     let mut hits = match source {
         "npm" => {
             let v = curl_json(&format!("https://registry.npmjs.org/-/v1/search?text={q}&size={PER_SOURCE}"))?;
@@ -279,11 +362,6 @@ fn remote(source: &str, q: &str) -> Res<Vec<Hit>> {
         }
     };
     hits.sort_by_key(|h: &Hit| rank_key(q, h, h.rank_pop()));
-    hits.truncate(PER_SOURCE);
-    if let Some(c) = &cache {
-        let _ = fs::create_dir_all(c.parent().unwrap());
-        let _ = fs::write(c, serde_json::to_vec(&hits).unwrap_or_default());
-    }
     Ok(hits)
 }
 
@@ -311,7 +389,8 @@ fn cache_dir() -> Option<PathBuf> {
 }
 
 /// Every source at once; a failing source is a warning, returned with the hits.
-pub fn search(q: &str, only: Option<&str>, envs: &[env_pkg::Ctx]) -> (Vec<Hit>, Vec<String>) {
+/// `want`: only packages that have this version (a prefix, as `hold:` takes it).
+pub fn search(q: &str, want: Option<&str>, only: Option<&str>, envs: &[env_pkg::Ctx]) -> (Vec<Hit>, Vec<String>) {
     let mut remotes: Vec<String> = ["npm", "pypi", "cargo", "appimage", "flathub"].map(String::from).to_vec();
     remotes.extend(envs.iter().filter(|c| c.is_pacman()).map(|c| format!("aur@{}", c.name)));
     // a SOURCE: prefix asks only that source: aur is every pacman environment's AUR, an
@@ -320,16 +399,35 @@ pub fn search(q: &str, only: Option<&str>, envs: &[env_pkg::Ctx]) -> (Vec<Hit>, 
     let envs: Vec<&env_pkg::Ctx> = envs.iter().filter(|c| only.is_none_or(|o| o == c.name)).collect();
     let mut hits = Vec::new();
     let mut warn = Vec::new();
+    if want.is_some() {
+        remotes.retain(|r| r != "flathub");
+        if only == Some("flathub") {
+            warn.push("flathub: keeps only the current build, so there is no @VERSION to look for".into());
+        }
+    }
     std::thread::scope(|sc| {
-        let r: Vec<_> = remotes.iter().map(|src| (src.clone(), sc.spawn(move || remote(src, q)))).collect();
+        let one = move |src: &str| {
+            let mut v = remote(src, q)?;
+            Ok::<_, String>(match want {
+                Some(w) => at_version(src, q, w, v),
+                None => {
+                    v.truncate(PER_SOURCE);
+                    (v, None)
+                }
+            })
+        };
+        let r: Vec<_> = remotes.iter().map(|src| (src.clone(), sc.spawn(move || one(src)))).collect();
         // each environment's repos, with its distro's popularity numbers where there are any
         let l: Vec<_> = envs
             .iter()
-            .map(|c| (c.name.clone(), sc.spawn(move || c.search_pkgs(q).map(|v| (v, distro_pop(c.backend()).map(|t| (t, c.is_pacman())))))))
+            .map(|c| (c.name.clone(), sc.spawn(move || c.search_pkgs(q, want).map(|v| (v, distro_pop(c.backend()).map(|t| (t, c.is_pacman())))))))
             .collect();
         for (src, h) in r {
             match h.join().unwrap_or_else(|_| Err("panicked".into())) {
-                Ok(v) => hits.extend(v),
+                Ok((v, w)) => {
+                    hits.extend(v);
+                    warn.extend(w.map(|w| format!("{src}: {w}")));
+                }
                 Err(e) => warn.push(format!("{src}: {e}")),
             }
         }
@@ -399,17 +497,26 @@ pub fn print(hits: &[Hit], listed: &BTreeSet<String>, plain: bool) {
         let ver: String = h.version.chars().take(vw).collect();
         println!("  {:w$}  {}  {}  {desc}{mark}", h.label(), ui::dim(format!("{ver:vw$}")), ui::dim(bar(h.pop)));
     }
-    println!("{}", ui::dim("add one: grabbit add SOURCE:NAME (e.g. grabbit add npm:prettier)"));
+    println!("{}", ui::dim(match hits.iter().find(|h| h.at.is_some()) {
+        Some(h) => format!("add one, held at that version: grabbit add SOURCE:NAME@VERSION (e.g. grabbit add {})", h.spec()),
+        None => "add one: grabbit add SOURCE:NAME (e.g. grabbit add npm:prettier)".into(),
+    }));
 }
 
 /// Insert `name` into `section` of packages.yaml's text, keeping comments and layout.
-/// Sources get `  key: id` (or `  key:`); environments get `    name:` under `packages:`.
-pub fn add_to_yaml(text: &str, section: &str, name: &str, is_env: bool) -> Res<String> {
+/// Sources get `  key: id` (or `  key:`), with `hold` a `{ src: id, hold: "1.2" }`;
+/// environments get `    name:` under `packages:`.
+pub fn add_to_yaml(text: &str, section: &str, name: &str, hold: Option<&str>, is_env: bool) -> Res<String> {
     let entry = match is_env {
         true => format!("    {name}:"),
         false => {
             let key = name.rsplit('/').next().unwrap_or(name).to_lowercase();
-            if key == name { format!("  {key}:") } else { format!("  {key}: \"{name}\"") }
+            match (key == name, hold) {
+                (true, None) => format!("  {key}:"),
+                (true, Some(v)) => format!("  {key}: {{ hold: \"{v}\" }}"),
+                (false, None) => format!("  {key}: \"{name}\""),
+                (false, Some(v)) => format!("  {key}: {{ src: \"{name}\", hold: \"{v}\" }}"),
+            }
         }
     };
     insert_entry(text, section, &entry, is_env)
@@ -529,12 +636,18 @@ pub fn appimage_key(repo: &str) -> String {
 }
 
 /// A `  key: id` entry: an appimage: owner/repo or a flathub: app id.
-pub fn add_keyed_to_yaml(text: &str, section: &str, key: &str, id: &str) -> Res<String> {
-    insert_entry(text, section, &format!("  {key}: {id}"), false)
+pub fn add_keyed_to_yaml(text: &str, section: &str, key: &str, id: &str, hold: Option<&str>) -> Res<String> {
+    let entry = match hold {
+        Some(v) => format!("  {key}: {{ src: {id}, hold: \"{v}\" }}"),
+        None => format!("  {key}: {id}"),
+    };
+    insert_entry(text, section, &entry, false)
 }
 
-/// PEP 503: case and runs of `-_.` don't matter in a Python package name.
+/// PEP 503: case and runs of `-_.` don't matter in a Python package name. A requirement's
+/// version part (`rich==13.0`, `rich[jupyter]>=13`) isn't part of the name.
 pub fn py_norm(n: &str) -> String {
+    let n = n.split(|c: char| "=<>!~[;@ ".contains(c)).next().unwrap_or(n);
     let mut out = String::new();
     for c in n.to_lowercase().chars() {
         match "-_.".contains(c) {
@@ -741,22 +854,49 @@ mod tests {
         assert_eq!(score("scanner", "nmap", "Network scanner"), 3);
         assert!(valid_query("nmap").is_ok() && valid_query("a b").is_err() && valid_query("$(x)").is_err());
         let src = ["npm".to_string(), "aur".into(), "kali".into()];
-        assert_eq!(parse_query("aur:claude", &src), Ok((Some("aur"), "claude")));
-        assert_eq!(parse_query("nmap", &src), Ok((None, "nmap")));
+        assert_eq!(parse_query("aur:claude", &src), Ok((Some("aur"), "claude", None)));
+        assert_eq!(parse_query("nmap", &src), Ok((None, "nmap", None)));
         assert!(parse_query("foo:x", &src).is_err() && parse_query("npm:", &src).is_err());
+    }
+
+    #[test]
+    fn versions_in_queries() {
+        let src = ["npm".to_string()];
+        assert_eq!(parse_query("npm:prettier@1.1.1", &src), Ok((Some("npm"), "prettier", Some("1.1.1"))));
+        assert_eq!(parse_query("fd@v10.1", &src), Ok((None, "fd", Some("10.1"))));
+        // halfway through typing it: a plain search
+        assert_eq!(parse_query("fd@", &src), Ok((None, "fd", None)));
+        assert_eq!(parse_query("fd@v", &src), Ok((None, "fd", None)));
+        for bad in ["@1.1.1", "fd@1@2", "fd@1:2", "npm:@1"] {
+            // the picker shows errors that start this way in place of "no matches"
+            assert!(parse_query(bad, &src).is_err_and(|e| e.starts_with("search for")), "{bad}");
+        }
+        assert_eq!(split_version("@google/gemini-cli"), Ok(("@google/gemini-cli", None)));
+        assert_eq!(split_version("@google/gemini-cli@v0.9"), Ok(("@google/gemini-cli", Some("0.9"))));
+        assert!(split_version("prettier@").is_err() && split_version("prettier@1 }").is_err());
+        assert!(repo_has("3.12", "3.12.16-2") && repo_has("7.95", "1:7.95+dfsg-3kali1") && repo_has("1.2", "1.2_1"));
+        assert!(!repo_has("3.1", "3.12.16-2") && !repo_has("1", "1:7.95-1"));
+        assert_eq!(py_norm("Rich[jupyter]>=13"), "rich");
     }
 
     #[test]
     fn adds_into_sections() {
         let y = "pypi:\n  vibe: mistral-vibe\n  # tools\n  qmlls:\n    src: x\n\nfeed:\n  k: x\n\narch:\n  image: a\n  packages:\n    jq:\n    # gui\n    firefox:\n  keep: 3\n";
-        let a = add_to_yaml(y, "pypi", "rich", false).unwrap();
+        let a = add_to_yaml(y, "pypi", "rich", None, false).unwrap();
         assert!(a.contains("    src: x\n  rich:\n\nfeed:"), "{a}");
-        let b = add_to_yaml(y, "arch", "aur/termius", true).unwrap();
+        let b = add_to_yaml(y, "arch", "aur/termius", None, true).unwrap();
         assert!(b.contains("    firefox:\n    aur/termius:\n  keep: 3"), "{b}");
-        let c = add_to_yaml(y, "npm", "@google/gemini-cli", false).unwrap();
+        let c = add_to_yaml(y, "npm", "@google/gemini-cli", None, false).unwrap();
         assert!(c.ends_with("npm:\n  gemini-cli: \"@google/gemini-cli\"\n"), "{c}");
-        let d = add_keyed_to_yaml("github:\n  codex: openai/codex\n\nappimage:\n  x: a/x\n", "appimage", "qownnotes", "pbek/QOwnNotes").unwrap();
+        let d = add_keyed_to_yaml("github:\n  codex: openai/codex\n\nappimage:\n  x: a/x\n", "appimage", "qownnotes", "pbek/QOwnNotes", None).unwrap();
         assert!(d.ends_with("appimage:\n  x: a/x\n  qownnotes: pbek/QOwnNotes\n"), "{d}");
+        // NAME@VERSION: held there
+        let e = add_to_yaml("npm:\n", "npm", "prettier", Some("3.9"), false).unwrap();
+        assert_eq!(e, "npm:\n  prettier: { hold: \"3.9\" }\n");
+        let f = add_to_yaml("npm:\n", "npm", "@google/gemini-cli", Some("0.9"), false).unwrap();
+        assert_eq!(f, "npm:\n  gemini-cli: { src: \"@google/gemini-cli\", hold: \"0.9\" }\n");
+        let g = add_keyed_to_yaml("appimage:\n", "appimage", "x", "a/x", Some("1.1.1")).unwrap();
+        assert_eq!(g, "appimage:\n  x: { src: a/x, hold: \"1.1.1\" }\n");
     }
 
     #[test]
@@ -774,6 +914,9 @@ mod tests {
         assert_eq!(add_lib_to_yaml(multiline, "b").unwrap(), multiline.replace("requests #", "requests, b #"));
         let block = "pypi:\n  python:\n    libs:\n    - a # keep\n    bin:\n    - python\n  other:\n    libs:\n    - c\n";
         assert_eq!(add_lib_to_yaml(block, "b").unwrap(), block.replace("- a # keep\n", "- a # keep\n    - b\n"));
+        let pinned = add_lib_to_yaml("pypi:\n  python:\n    libs: [a]\n", "b==1.1.1").unwrap();
+        assert_eq!(pinned, "pypi:\n  python:\n    libs: [a, b==1.1.1]\n");
+        assert_eq!(remove_lib_from_yaml(&pinned, "b").unwrap(), "pypi:\n  python:\n    libs: [a]\n");
         let empty = "pypi: { python: { libs: [] } }";
         assert_eq!(add_lib_to_yaml(empty, "123").unwrap(), empty.replace("[]", "[\"123\"]"));
         let anchored = "pypi:\n  python:\n    libs: &libs\n      - a\n";

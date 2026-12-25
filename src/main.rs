@@ -112,13 +112,17 @@ fn hold_spec<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Hold>, D::
     match serde_norway::Value::deserialize(d)? {
         serde_norway::Value::Bool(true) => Ok(Some(Hold::Keep)),
         serde_norway::Value::Bool(false) => Ok(None),
-        serde_norway::Value::String(p) if !p.trim_start_matches('v').is_empty() && p.len() <= 50 && p.chars().all(|c| c.is_ascii_alphanumeric() || "._-+".contains(c)) => {
-            Ok(Some(Hold::Prefix(p.trim_start_matches('v').to_string())))
-        }
+        serde_norway::Value::String(p) if hold_prefix(&p).is_some() => Ok(hold_prefix(&p).map(|p| Hold::Prefix(p.into()))),
         // `hold: 1.10` would be the float 1.1
         serde_norway::Value::Number(n) => Err(D::Error::custom(format!("quote the version: hold: \"{n}\""))),
         _ => Err(D::Error::custom("hold is true, or a version prefix like \"1.2\"")),
     }
+}
+
+/// A version prefix as `hold:` and NAME@VERSION take it, without its leading v.
+fn hold_prefix(p: &str) -> Option<&str> {
+    let v = p.trim_start_matches('v');
+    (!v.is_empty() && p.len() <= 50 && p.chars().all(|c| c.is_ascii_alphanumeric() || "._-+".contains(c))).then_some(v)
 }
 
 /// `v` is `prefix` or starts with it at a component boundary (`1.2` takes 1.2, 1.2.7, 1.2-rc1).
@@ -351,6 +355,7 @@ fn cli() -> Res<()> {
         if let [bad, ..] = words.iter().filter(|a| a.starts_with('-')).collect::<Vec<_>>()[..] {
             return Err(help::usage_error(&format!("unexpected argument '{bad}'"), "grabbit search [OPTIONS] [QUERY]"));
         }
+        SEARCHING.store(true, std::sync::atomic::Ordering::Relaxed);
         let ctxs: Vec<env_pkg::Ctx> = envs.keys().filter_map(|e| ctx(e).ok()).collect();
         let listed: std::collections::BTreeSet<String> = pkgs_listed(&plain_pkgs_and_envs(&env_pkgs, &plain));
         let q = match words[..] {
@@ -358,8 +363,8 @@ fn cli() -> Res<()> {
             [q] => q.as_str(),
             _ => return Err(help::usage_error("one query at a time", "grabbit search [OPTIONS] [QUERY]")),
         };
-        let (only, q) = search::parse_query(q, &search::sources(&ctxs))?;
-        let (hits, warn) = search::search(q, only, &ctxs);
+        let (only, q, want) = search::parse_query(q, &search::sources(&ctxs))?;
+        let (hits, warn) = search::search(q, want, only, &ctxs);
         for w in warn {
             eprintln!("{} {w}", ui::yellow("warning:"));
         }
@@ -371,8 +376,12 @@ fn cli() -> Res<()> {
             return Err(help::usage_error("give one SOURCE:NAME, as grabbit search shows it", "grabbit add <SOURCE:NAME>"));
         };
         let (section, name) = spec.split_once(':').ok_or_else(|| help::usage_error(&format!("'{spec}' is not SOURCE:NAME"), "grabbit add <SOURCE:NAME>"))?;
+        let (name, want) = search::split_version(name)?;
         if section == "lib" {
-            return add_lib(&paths, name, &plain_pkgs_and_envs(&env_pkgs, &plain), guard);
+            return add_lib(&paths, name, want, &plain_pkgs_and_envs(&env_pkgs, &plain), guard);
+        }
+        if let Some(v) = want.filter(|_| section == "flathub" || envs.contains_key(section)) {
+            return Err(format!("{section} only has the version it publishes now; leave off @{v}"));
         }
         let appimage = section == "appimage";
         if section == "flathub" && !flathub_id_ok(name) {
@@ -390,8 +399,9 @@ fn cli() -> Res<()> {
         if name.is_empty() || name.chars().any(|c| c.is_whitespace() || "\"'#:{}[],&*!|>%`".contains(c)) {
             return Err(format!("'{name}' is not a package name"));
         }
-        if pkgs_listed(&plain_pkgs_and_envs(&env_pkgs, &plain)).contains(&spec.to_lowercase()) {
-            return Err(format!("{spec} is already in packages.yaml"));
+        if pkgs_listed(&plain_pkgs_and_envs(&env_pkgs, &plain)).contains(&format!("{section}:{name}").to_lowercase()) {
+            let hint = want.map(|v| format!("; to change its version, set hold: \"{v}\" there")).unwrap_or_default();
+            return Err(format!("{section}:{name} is already in packages.yaml{hint}"));
         }
         let text = fs::read_to_string(&paths.config).map_err(|e| format!("{}: {e}", paths.config.display()))?;
         let new = match appimage {
@@ -402,15 +412,15 @@ fn cli() -> Res<()> {
                     .into_iter()
                     .find(|k| !taken(k))
                     .ok_or(format!("both names for {name} are taken in packages.yaml; add it by hand"))?;
-                search::add_keyed_to_yaml(&text, "appimage", &key, name)?
+                search::add_keyed_to_yaml(&text, "appimage", &key, name, want)?
             }
             false if section == "flathub" => {
                 let taken = |k: &str| env_pkgs.contains_key(k) || plain.contains_key(k);
                 let last = name.rsplit('.').next().unwrap_or(name).to_lowercase();
                 let key = [last, name.to_lowercase().replace('.', "-")].into_iter().find(|k| !taken(k)).ok_or(format!("both names for {name} are taken in packages.yaml; add it by hand"))?;
-                search::add_keyed_to_yaml(&text, "flathub", &key, name)?
+                search::add_keyed_to_yaml(&text, "flathub", &key, name, None)?
             }
-            false => search::add_to_yaml(&text, section, name, is_env)?,
+            false => search::add_to_yaml(&text, section, name, want, is_env)?,
         };
         return save_added(&paths, spec, &new, guard, |p| {
             p.len() > pkgs_count(&env_pkgs, &plain)
@@ -684,8 +694,9 @@ fn pkgs_listed(pkgs: &[&Pkg]) -> std::collections::BTreeSet<String> {
     out
 }
 
-/// `grabbit add lib:NAME`: into the shared venv's libs list, then sync (which re-resolves it).
-fn add_lib(paths: &Paths, name: &str, pkgs: &[&Pkg], guard: Option<fs::File>) -> Res<()> {
+/// `grabbit add lib:NAME[@VERSION]`: into the shared venv's libs list (`NAME==VERSION`, exactly
+/// that one), then sync (which re-resolves it).
+fn add_lib(paths: &Paths, name: &str, want: Option<&str>, pkgs: &[&Pkg], guard: Option<fs::File>) -> Res<()> {
     let usage = "grabbit add lib:<NAME>";
     if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c)) {
         return Err(help::usage_error(&format!("'{name}' is not a Python package name"), usage));
@@ -695,7 +706,7 @@ fn add_lib(paths: &Paths, name: &str, pkgs: &[&Pkg], guard: Option<fs::File>) ->
         return Err(format!("{name} is already in the libs list"));
     }
     let text = fs::read_to_string(&paths.config).map_err(|e| format!("{}: {e}", paths.config.display()))?;
-    let new = search::add_lib_to_yaml(&text, name)?;
+    let new = search::add_lib_to_yaml(&text, &want.map_or(name.to_string(), |v| format!("{name}=={v}")))?;
     save_added(paths, name, &new, guard, |p| {
         p.values().flat_map(|p| p.libs.iter().flatten()).any(|lib| search::py_norm(lib) == normalized)
     })
@@ -1588,7 +1599,9 @@ fn resolve(p: &Pkg) -> Res<Lock> {
 }
 
 fn npm_versions(name: &str) -> Res<Vec<String>> {
-    let v = json(&format!("https://registry.npmjs.org/{name}"))?;
+    // the install metadata: the same versions without readmes, a fraction of the size
+    let url = format!("https://registry.npmjs.org/{name}");
+    let v: Value = serde_json::from_str(&curl_with(&url, &["-H", "Accept: application/vnd.npm.install-v1+json"])?).map_err(|e| format!("{url}: {e}"))?;
     Ok(v["versions"].as_object().map(|m| m.keys().cloned().collect()).unwrap_or_default())
 }
 
@@ -1600,6 +1613,23 @@ fn pypi_versions(v: &Value) -> Vec<String> {
 
 fn cargo_versions(v: &Value) -> Vec<String> {
     v["versions"].as_array().into_iter().flatten().filter(|x| x["yanked"] != true).filter_map(|x| x["num"].as_str().map(String::from)).collect()
+}
+
+/// A crate's unyanked versions from the index cargo itself reads: a CDN without the API's one
+/// request a second, which the picker's lookups would break.
+fn crate_index(name: &str) -> Res<Vec<String>> {
+    let n = name.to_lowercase();
+    if n.is_empty() || !n.chars().all(|c| c.is_ascii_alphanumeric() || "_-".contains(c)) {
+        return Err(format!("{name:?} is not a crate name"));
+    }
+    let dir = match n.len() {
+        1 | 2 => n.len().to_string(),
+        3 => format!("3/{}", &n[..1]),
+        _ => format!("{}/{}", &n[..2], &n[2..4]),
+    };
+    let lines = curl(&format!("https://index.crates.io/{dir}/{n}"))?;
+    let all: Vec<Value> = lines.lines().map(serde_json::from_str).collect::<Result<_, _>>().map_err(|e| format!("crates.io index: {e}"))?;
+    Ok(all.iter().filter(|v| v["yanked"] != true).filter_map(|v| v["vers"].as_str().map(String::from)).collect())
 }
 
 fn gem_versions(name: &str) -> Res<Vec<String>> {
@@ -1648,7 +1678,7 @@ fn versions(p: &Pkg) -> Res<Vec<String>> {
         }
         ("npm", name) => npm_versions(name)?,
         ("pypi", name) => pypi_versions(&json(&format!("https://pypi.org/pypi/{name}/json"))?),
-        ("cargo", name) => cargo_versions(&json(&format!("https://crates.io/api/v1/crates/{name}"))?),
+        ("cargo", name) => crate_index(name)?,
         ("go", path) => go_versions(go_module(path)?.0)?,
         ("gem", name) => gem_versions(name)?,
         ("flathub", _) => return Err("Flathub keeps only the current build; see `flatpak remote-info --log --user flathub ID`".into()),
@@ -2865,9 +2895,21 @@ fn save_lock(paths: &Paths, lock: &BTreeMap<String, Lock>) -> Res<()> {
         .map_err(|e| format!("{}: {e}", paths.lock.display()))
 }
 
+/// Set by `grabbit search`: its curls give up after 10 s and print no errors (the picker has
+/// the screen; a failure comes back as a warning).
+static SEARCHING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 fn curl(url: &str) -> Res<String> {
+    curl_with(url, &[])
+}
+
+fn curl_with(url: &str, extra: &[&str]) -> Res<String> {
     let mut cmd = Command::new("curl");
-    cmd.args(["-fsSL", "-A", "grabbit", url]);
+    match SEARCHING.load(std::sync::atomic::Ordering::Relaxed) {
+        true => cmd.args(["-fsL", "--max-time", "10"]),
+        false => cmd.arg("-fsSL"),
+    };
+    cmd.args(["-A", "grabbit"]).args(extra).arg(url);
     match env::var("GITHUB_TOKEN") {
         // The token goes in on stdin so it never shows up in the process list.
         Ok(t) if url.starts_with("https://api.github.com/") => {

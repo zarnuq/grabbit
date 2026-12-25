@@ -124,13 +124,18 @@ impl State<'_> {
             KeyCode::Enter if self.busy() => {}
             KeyCode::Char('l') if ctrl && self.busy() => {}
             KeyCode::Enter => match self.table.selected().and_then(|i| self.hits.get(i)) {
-                Some(h) if self.listed.contains(&h.key()) => self.note = format!("{} is already in packages.yaml", h.spec()),
+                Some(h) if self.listed.contains(&h.key()) => {
+                    let hint = h.at.as_ref().map(|v| format!("; set hold: \"{v}\" there")).unwrap_or_default();
+                    self.note = format!("{} is already in packages.yaml{hint}", h.key());
+                }
                 Some(h) => return Act::Add(h.spec()),
                 None => {}
             },
             KeyCode::Char('l') if ctrl => match self.table.selected().and_then(|i| self.hits.get(i)) {
                 Some(h) if h.source != "pypi" => self.note = "^l adds PyPI rows only (as a lib)".into(),
                 Some(h) if self.listed.contains(&h.key()) => self.note = format!("{} is already in packages.yaml", h.name),
+                // a lib is pinned to the one version on the row
+                Some(h) if h.at.is_some() => return Act::Add(format!("lib:{}@{}", h.name, h.version)),
                 Some(h) => return Act::Add(format!("lib:{}", h.name)),
                 None => {}
             },
@@ -145,7 +150,7 @@ impl State<'_> {
                 self.edit();
             }
             KeyCode::Char('w') if ctrl => {
-                let keep = self.query.trim_end_matches(|c: char| !"._+-".contains(c)).trim_end_matches(|c: char| "._+-".contains(c)).len();
+                let keep = self.query.trim_end_matches(|c: char| !"._+-@".contains(c)).trim_end_matches(|c: char| "._+-@".contains(c)).len();
                 self.query.truncate(keep);
                 self.edit();
             }
@@ -166,7 +171,7 @@ impl State<'_> {
                 };
                 self.edit();
             }
-            KeyCode::Char(c) if !ctrl && self.query.len() < 64 && (c.is_ascii_alphanumeric() || "._+-:".contains(c)) => {
+            KeyCode::Char(c) if !ctrl && self.query.len() < 64 && (c.is_ascii_alphanumeric() || "._+-:@".contains(c)) => {
                 self.query.push(c);
                 self.edit();
             }
@@ -189,12 +194,18 @@ impl State<'_> {
         f.render_widget(Paragraph::new(Line::from(state)).alignment(Alignment::Right), top);
         f.render_widget(Paragraph::new("─".repeat(rule.width as usize)).style(fg(SURFACE1)), rule);
 
-        let pypi = self.table.selected().and_then(|i| self.hits.get(i)).is_some_and(|h| h.source == "pypi");
+        let row = self.table.selected().and_then(|i| self.hits.get(i));
+        let pypi = row.is_some_and(|h| h.source == "pypi");
+        let add = match row {
+            Some(Hit { at: Some(v), .. }) => format!("add, held at {v}  "),
+            Some(_) if self.query.contains('@') => "add (not held: follows its repo)  ".into(),
+            _ => "add  ".into(),
+        };
         let keys = Line::from(vec![
             Span::styled(" ↑↓ ", fg(MAUVE)),
             Span::styled("move  ", fg(OVERLAY0)),
             Span::styled("⏎ ", fg(MAUVE)),
-            Span::styled("add  ", fg(OVERLAY0)),
+            Span::styled(add, fg(OVERLAY0)),
             Span::styled(if pypi { "^l " } else { "" }, fg(MAUVE)),
             Span::styled(if pypi { "add as lib  " } else { "" }, fg(OVERLAY0)),
             Span::styled("^s ", fg(MAUVE)),
@@ -219,7 +230,11 @@ impl State<'_> {
                 (false, Some(w)) if w.starts_with("unknown source") || w.starts_with("search for") => (w.clone(), PEACH),
                 _ => ("no matches".to_string(), OVERLAY0),
             };
-            f.render_widget(Paragraph::new(Line::styled(msg, fg(color))).alignment(Alignment::Center), body.inner(ratatui::layout::Margin::new(0, 1)));
+            let mut lines = vec![Line::styled(msg, fg(color))];
+            if self.query.is_empty() {
+                lines.push(Line::styled("name@1.1.1 looks only for that version (name@1.1: the newest 1.1.x)", fg(OVERLAY0)));
+            }
+            f.render_widget(Paragraph::new(lines).alignment(Alignment::Center), body.inner(ratatui::layout::Margin::new(0, 1)));
             return;
         }
 
@@ -263,8 +278,8 @@ pub fn run(envs: &[env_pkg::Ctx], listed: &BTreeSet<String>) -> Res<()> {
         let picked = ui_loop(&mut term, listed, search::sources(envs), |q, seq, tx: mpsc::Sender<_>| {
             sc.spawn(move || {
                 let found = match search::parse_query(&q, &search::sources(envs)) {
-                    Ok((only, q)) => {
-                        let (hits, warn) = search::search(q, only, envs);
+                    Ok((only, q, want)) => {
+                        let (hits, warn) = search::search(q, want, only, envs);
                         (seq, q.to_string(), hits, warn)
                     }
                     Err(e) => (seq, String::new(), vec![], vec![e]),
@@ -332,7 +347,7 @@ mod tests {
         let mut state = State {
             query: "new".into(),
             shown_q: "old".into(),
-            hits: vec![Hit { source: "pypi".into(), name: "old".into(), version: "1".into(), desc: String::new(), pop: None }],
+            hits: vec![Hit { source: "pypi".into(), name: "old".into(), version: "1".into(), desc: String::new(), pop: None, at: None }],
             warn: vec![],
             table,
             seq: 1,
@@ -355,5 +370,9 @@ mod tests {
         state.hits[0].name = "new".into();
         assert!(matches!(state.key(enter), Act::Add(spec) if spec == "pypi:new"));
         assert!(matches!(state.key(lib), Act::Add(spec) if spec == "lib:new"));
+        // NAME@VERSION: held at what was typed; a lib pinned to the row's version
+        (state.hits[0].version, state.hits[0].at) = ("1.1.4".into(), Some("1.1".into()));
+        assert!(matches!(state.key(enter), Act::Add(spec) if spec == "pypi:new@1.1"));
+        assert!(matches!(state.key(lib), Act::Add(spec) if spec == "lib:new@1.1.4"));
     }
 }
