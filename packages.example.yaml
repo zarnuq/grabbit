@@ -14,7 +14,7 @@ toolchains:
   uv:                        # uv and uvx, the newest
 
 github:
-  ripgrep: BurntSushi/ripgrep
+  rg: BurntSushi/ripgrep
   fd: { src: sharkdp/fd, asset: x86_64-unknown-linux-musl.tar.gz }   # pick the asset by suffix
   tool: { src: owner/tool, build: "make && cp tool $OUT/" }            # build the source tarball
 

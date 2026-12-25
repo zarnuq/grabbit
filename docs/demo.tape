@@ -21,7 +21,7 @@ Hide
 Type@1ms `D=$(mktemp -d /tmp/demo.XXX) && mkdir -p $D/.config/grabbit && export HOME=$D XDG_CONFIG_HOME=$D/.config XDG_DATA_HOME=$D/.local/share XDG_BIN_HOME=$D/.local/bin XDG_CACHE_HOME=$D/.cache PATH=$D/.local/share/grabbit/bin:$PWD/target/release:/usr/bin:/bin && cd $D/.config/grabbit || exit`
 Enter
 Wait
-Type@1ms `printf '%s\n' 'github:' '  ripgrep: BurntSushi/ripgrep' '' 'npm:' '  prettier:' '' 'pypi:' '  ropper: { python: "3.12" }' > packages.yaml; mkdir $D/.config/nvim; printf 'filetype indent off\nset noautoindent number\n' > $D/.config/nvim/init.vim; clear`
+Type@1ms `printf '%s\n' 'github:' '  rg: BurntSushi/ripgrep' '' 'npm:' '  prettier:' '' 'pypi:' '  ropper: { python: "3.12" }' > packages.yaml; mkdir $D/.config/nvim; printf 'filetype indent off\nset noautoindent number\n' > $D/.config/nvim/init.vim; clear`
 Enter
 Wait
 Show

@@ -16,6 +16,7 @@ mod env_pkg;
 mod help;
 mod history;
 mod list;
+mod needs;
 mod preview;
 mod search;
 mod tools;
@@ -23,6 +24,8 @@ mod tui;
 mod ui;
 mod why;
 mod x;
+
+use needs::musl_system;
 
 type Res<T> = Result<T, String>;
 
@@ -264,7 +267,20 @@ impl Paths {
     }
 }
 
+/// `grabbit list | head -1`: println! panics once head has left. That is no error of ours, so
+/// it ends without the report.
+fn quiet_on_closed_pipe() {
+    let report = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let closed = |m: &String| m.starts_with("failed printing to stdout") && m.contains("Broken pipe");
+        if !info.payload().downcast_ref().is_some_and(closed) {
+            report(info);
+        }
+    }));
+}
+
 fn main() {
+    quiet_on_closed_pipe();
     if let Err(e) = cli() {
         eprintln!("{} {e}", ui::paint("1;31", "error:"));
         std::process::exit(1);
@@ -1091,7 +1107,10 @@ fn load_manifest(path: &Path) -> Res<(BTreeMap<String, Pkg>, BTreeMap<String, en
                     source_id_ok(&section, &id).map_err(|e| at(&e))?;
                     p.src = format!("{section}:{id}");
                 }
-                if name.starts_with('.') || name.contains('/') || ["bin", "bin.new", "bin.old", "share"].contains(&name.as_str()) || tools::is_key(&name) {
+                if let Some((_, short)) = name.rsplit_once('/') {
+                    return Err(at(&format!("a name can't have a / in it; write {short}: \"{name}\"")));
+                }
+                if name.starts_with('.') || ["bin", "bin.new", "bin.old", "share"].contains(&name.as_str()) || tools::is_key(&name) {
                     return Err(at("this name is taken by grabbit's own store layout"));
                 }
                 if pkgs.insert(name.clone(), p).is_some() {
@@ -1156,7 +1175,9 @@ fn load_manifest(path: &Path) -> Res<(BTreeMap<String, Pkg>, BTreeMap<String, en
 /// `pins`: the versions to install instead of the lock's (a rollback); output and the lock
 /// still compare against `lock`.
 fn sync(paths: &Paths, pkgs: &BTreeMap<String, Pkg>, lock: &mut BTreeMap<String, Lock>, refresh: &[&str], envs: &[&str], pins: Option<&BTreeMap<String, Lock>>) -> Res<()> {
-    let mut failed = Vec::new();
+    let mut failed: Vec<&str> = Vec::new();
+    // packages by the toolchain they wait for, when it failed; and how many in all
+    let (mut waiting, mut blocked): (BTreeMap<&str, Vec<&str>>, usize) = Default::default();
     let mut linked = Vec::new();
     // the first sync with history: save the lock as it was, so this sync can be rolled back
     let keep = history_keep(paths);
@@ -1211,8 +1232,14 @@ fn sync(paths: &Paths, pkgs: &BTreeMap<String, Pkg>, lock: &mut BTreeMap<String,
                     linked.extend(bins)
                 }
                 Err(e) => {
-                    out.line(ui::pkg_line(name, width, ui::Change::Failed(&e)), true);
-                    failed.push(name.as_str());
+                    // one line for all that wait for a toolchain which just failed
+                    match failed.iter().find(|t| e == tools::not_installed(t)) {
+                        Some(t) => waiting.entry(t).or_default().push(name.as_str()),
+                        None => {
+                            out.line(ui::pkg_line(name, width, ui::Change::Failed(&e)), true);
+                            failed.push(name.as_str());
+                        }
+                    }
                     // keep whatever the old version still links
                     if let Some(l) = lock.get(name.as_str()) {
                         let old = paths.installed_dir(name, l);
@@ -1222,6 +1249,14 @@ fn sync(paths: &Paths, pkgs: &BTreeMap<String, Pkg>, lock: &mut BTreeMap<String,
                     }
                 }
             }
+        }
+        for (tool, names) in std::mem::take(&mut waiting) {
+            blocked += names.len();
+            let who = match names.len() {
+                n if n > 4 => format!("{} and {} more", names[..3].join(", "), n - 3),
+                _ => names.join(", "),
+            };
+            out.line(format!("  {} {who} {}", ui::red("✗"), ui::red(format!("need{} {tool}, which failed", if names.len() == 1 { "s" } else { "" }))), true);
         }
         for name in gone.get(kind).into_iter().flatten() {
             out.line(ui::pkg_line(name, width, ui::Change::Gone), true);
@@ -1252,6 +1287,7 @@ fn sync(paths: &Paths, pkgs: &BTreeMap<String, Pkg>, lock: &mut BTreeMap<String,
     }
     match failed.is_empty() {
         true => Ok(()),
+        false if blocked > 0 => Err(format!("failed: {}, and {blocked} that need what failed", failed.join(", "))),
         false => Err(format!("failed: {}", failed.join(", "))),
     }
 }
@@ -1262,6 +1298,8 @@ struct Prepared {
     dir: PathBuf,
     replacement: bool,
     held: bool,
+    /// what a part of it misses on this machine
+    notes: Vec<String>,
 }
 
 /// Kinds whose installs must not overlap each other: flatpak's one installation, and cargo
@@ -1307,9 +1345,13 @@ fn prepare_one(paths: &Paths, name: &str, pkg: &Pkg, old: Option<&Lock>, refresh
     let outside_hold = |o: &Lock| matches!(&pkg.hold, Some(Hold::Prefix(p)) if !hold_matches(p, &o.version));
     // a libs list's pins are for one Python: another one resolves them again
     let other_python = |o: &Lock| pkg.libs.is_some() && tools::moved(&paths.store, pkg, &paths.installed_dir(name, o));
+    // the musl build this machine needed last time (see `install_working`) is the one to look for
+    let sticky = !musl_system() && !spec_changed && old.and_then(|o| o.url.as_deref()).is_some_and(|u| file_part(u).contains("musl"));
+    // (while there is one)
+    let newest = || resolve_for(pkg, sticky || musl_system()).or_else(|e| if sticky { resolve(pkg) } else { Err(e) });
     let mut want = match old {
         Some(o) if !refresh && !spec_changed && !outside_hold(o) && !legacy_inputs_changed(pkg, o)? && !other_python(o) => o.clone(),
-        _ => match (resolve(pkg)?, old) {
+        _ => match (newest()?, old) {
             (new, Some(o)) if !spec_changed && same_resolution(o, &new) => o.clone(),
             (new, _) => new,
         },
@@ -1333,6 +1375,7 @@ fn prepare_one(paths: &Paths, name: &str, pkg: &Pkg, old: Option<&Lock>, refresh
     }
     want.spec = Some(spec);
     let dir = paths.installed_dir(name, &want);
+    let mut notes = Vec::new();
     if changed || !tools::ready(&paths.store, pkg, &dir) {
         // what a build's header line says: which package, and why it is being built
         let why = match old {
@@ -1340,9 +1383,68 @@ fn prepare_one(paths: &Paths, name: &str, pkg: &Pkg, old: Option<&Lock>, refresh
             Some(_) => format!("{v} (reinstall)"),
             None => format!("{v} (new)"),
         };
-        install(pkg, &mut want, &dir, &format!("{name} {why}"))?;
+        notes = install_working(name, pkg, &mut want, &dir, &format!("{name} {why}"))?;
     }
-    Ok(Prepared { want, dir, replacement, held })
+    Ok(Prepared { want, dir, replacement, held, notes })
+}
+
+/// `install`, then ask whether the result can start on this machine. If not, the release's build
+/// for the other libc gets a try: a musl one is usually self-contained, so it runs where the
+/// loader is missing (NixOS) or glibc is too old. An install that can't start is an error, and
+/// goes: an update leaves the version that works. Returns what to tell about one that can.
+fn install_working(name: &str, pkg: &Pkg, want: &mut Lock, dir: &Path, label: &str) -> Res<Vec<String>> {
+    // the marker comes last: an install nobody looked at is not finished
+    let version = want.version.clone();
+    let finish = |found: needs::Needs| -> Res<Vec<String>> {
+        let store = dir.parent().and_then(Path::parent).ok_or("store dir has no parent")?;
+        fs::write(dir.join(OK_MARK), tools::marker(store, pkg, &version)).map_err(|e| e.to_string())?;
+        Ok(found.notes())
+    };
+    install(pkg, want, dir, label)?;
+    let first = look(name, pkg, dir);
+    let Some(why) = first.unusable() else { return finish(first) };
+    if let Some(mut other) = other_build(pkg, want) && install(pkg, &mut other, dir, label).is_ok() {
+        let second = look(name, pkg, dir);
+        if second.unusable().is_none() {
+            let notes = finish(second)?;
+            (want.url, want.hash) = (other.url, other.hash);
+            return Ok(notes);
+        }
+    }
+    let _ = fs::remove_dir_all(dir);
+    Err(why)
+}
+
+/// What the install in `dir` misses on this machine. A flatpak brings its own system.
+fn look(name: &str, pkg: &Pkg, dir: &Path) -> needs::Needs {
+    match pkg.kind().0 {
+        "flathub" => needs::Needs::default(),
+        // a toolchain nobody listed has no commands, but it has to start all the same
+        tools::SECTION => needs::look(dir, &tools::programs(pkg, dir)),
+        _ => needs::look(dir, &bins(name, pkg, dir).unwrap_or_default()),
+    }
+}
+
+/// The asset for the other libc in the release `lock` came from, if grabbit picked that one itself.
+fn other_build(pkg: &Pkg, lock: &Lock) -> Option<Lock> {
+    let picked = pkg.asset.is_none() && pkg.build.is_none() && pkg.r#ref.is_none();
+    // (uv only with a published hash, as in tools::resolve)
+    let (src, hashed) = match pkg.kind() {
+        (tools::SECTION, id) if id.starts_with("uv@") => (tools::UV, true),
+        (k, _) if FORGES.contains(&k) && picked => (pkg.src.as_str(), false),
+        _ => return None,
+    };
+    let pkg = Pkg { src: src.into(), ..Default::default() };
+    let (kind, id) = pkg.kind();
+    // zq: a release older than the forge's newest 100 isn't found, and gets no second try
+    let release = releases(kind, id).ok()?.0.into_iter().find(|r| r["tag_name"] == lock.version.as_str())?;
+    let other = release_lock(&pkg, &release, !file_part(lock.url.as_deref()?).contains("musl")).ok()?;
+    (other.url != lock.url && (other.hash.is_some() || !hashed)).then_some(other)
+}
+
+/// The file name in a URL.
+fn file_part(url: &str) -> &str {
+    url.split(['?', '#']).next().and_then(|p| p.rsplit('/').next()).unwrap_or(url)
 }
 
 /// Upstream has nothing newer than `old`. A libs entry compares its pins by name and version:
@@ -1359,7 +1461,7 @@ fn same_resolution(old: &Lock, new: &Lock) -> bool {
 /// The lock entry only changes once the new version is in place,
 /// so a failed update leaves the old version installed and linked.
 fn commit_one(paths: &Paths, name: &str, pkg: &Pkg, prep: Prepared, lock: &mut BTreeMap<String, Lock>, out: &mut ui::Group) -> Res<Vec<String>> {
-    let Prepared { mut want, dir, replacement, held } = prep;
+    let Prepared { mut want, dir, replacement, held, notes } = prep;
     let old = lock.get(name);
     let v = &want.version;
     let (change, changed) = match old.map(|o| o.version.as_str()) {
@@ -1370,6 +1472,9 @@ fn commit_one(paths: &Paths, name: &str, pkg: &Pkg, prep: Prepared, lock: &mut B
         Some(_) => (ui::Change::Same(v), false),
     };
     out.line(ui::pkg_line(name, out.width, change), changed);
+    for n in notes {
+        out.line(format!("    {} {n}", ui::yellow("!")), true);
+    }
     let bins = bins(name, pkg, &dir)?;
     let previous_dir = old.map(|o| paths.installed_dir(name, o));
     let destination = pkg.dest.as_deref().map(expand_dest).transpose()?;
@@ -1416,6 +1521,8 @@ fn commit_one(paths: &Paths, name: &str, pkg: &Pkg, prep: Prepared, lock: &mut B
         }
     } else if let Ok(id) = fs::read_to_string(dir.join(FLATPAK_ID)) {
         export_flatpak_desktop(paths, name, &id)
+    } else if let (Some(app), Some((cmd, _))) = (electron_app(&dir), bins.iter().find(|(c, _)| c == name).or(bins.first())) {
+        write_electron_desktop(paths, name, cmd, &app)
     } else {
         Ok(())
     };
@@ -1596,6 +1703,34 @@ fn check(pkgs: &BTreeMap<String, Pkg>, lock: &BTreeMap<String, Lock>, notify: bo
 
 /// Ask upstream for its newest version.
 fn resolve(p: &Pkg) -> Res<Lock> {
+    resolve_for(p, musl_system())
+}
+
+/// What `p` installs from a forge's release.
+fn release_lock(p: &Pkg, rel: &Value, musl: bool) -> Res<Lock> {
+    let (kind, repo) = p.kind();
+    let lock = |version, url, hash| Ok(Lock { version, url, hash, ..Default::default() });
+    let tag = text(&rel["tag_name"], "release tag")?;
+    if p.build.is_some() {
+        let url = match kind {
+            "github" => format!("https://github.com/{repo}/archive/refs/tags/{tag}.tar.gz"),
+            _ => text(&rel["tarball_url"], "source tarball")?,
+        };
+        return lock(tag, Some(url), None);
+    }
+    let assets = rel["assets"].as_array().map_or(&[][..], Vec::as_slice);
+    let asset = match &p.asset {
+        Some(want) => assets.iter().find(|a| a["name"].as_str().is_some_and(|n| n.ends_with(want.as_str()))),
+        None if kind == "appimage" => pick_appimage(assets),
+        None => pick_asset(assets, repo.rsplit('/').next().unwrap_or(repo), musl),
+    };
+    let asset = asset.ok_or(format!("{tag} has no linux {} asset; set `asset`", env::consts::ARCH))?;
+    let url = text(&asset["browser_download_url"], "asset url")?;
+    lock(tag, Some(url), asset_hash(assets, asset)?)
+}
+
+/// `musl`: take a release's musl build over its glibc one.
+fn resolve_for(p: &Pkg, musl: bool) -> Res<Lock> {
     let lock = |version, url, hash| Ok(Lock { version, url, hash, ..Default::default() });
     if let (Some(libs), Some(h)) = (&p.libs, libs_hash(p)?) {
         let pins = tools::resolve_libs(p, libs)?;
@@ -1611,7 +1746,7 @@ fn resolve(p: &Pkg) -> Res<Lock> {
         newest_held(x, versions.iter().map(String::as_str)).map(String::from).ok_or(format!("no {what} version matches hold \"{x}\""))
     };
     match p.kind() {
-        (tools::SECTION, key) => tools::resolve(key),
+        (tools::SECTION, key) => tools::resolve(key, musl),
         // appimage: a GitHub release's AppImage
         (kind, repo) if FORGES.contains(&kind) && p.r#ref.is_some() => {
             let r = p.r#ref.as_deref().unwrap_or_default();
@@ -1624,26 +1759,7 @@ fn resolve(p: &Pkg) -> Res<Lock> {
             };
             lock(version, Some(url), None)
         }
-        (kind, repo) if FORGES.contains(&kind) || kind == "appimage" => {
-            let rel = release(p, prefix)?;
-            let tag = text(&rel["tag_name"], "release tag")?;
-            if p.build.is_some() {
-                let url = match kind {
-                    "github" => format!("https://github.com/{repo}/archive/refs/tags/{tag}.tar.gz"),
-                    _ => text(&rel["tarball_url"], "source tarball")?,
-                };
-                return lock(tag, Some(url), None);
-            }
-            let assets = rel["assets"].as_array().map_or(&[][..], Vec::as_slice);
-            let asset = match &p.asset {
-                Some(want) => assets.iter().find(|a| a["name"].as_str().is_some_and(|n| n.ends_with(want.as_str()))),
-                None if kind == "appimage" => pick_appimage(assets),
-                None => pick_asset(assets, repo.rsplit('/').next().unwrap_or(repo)),
-            };
-            let asset = asset.ok_or(format!("{tag} has no linux {} asset; set `asset`", env::consts::ARCH))?;
-            let url = text(&asset["browser_download_url"], "asset url")?;
-            lock(tag, Some(url), asset_hash(assets, asset)?)
-        }
+        (kind, _) if FORGES.contains(&kind) || kind == "appimage" => release_lock(p, &release(p, prefix)?, musl),
         // flathub: the remote's current commit; the version shown is the app's own plus the commit
         ("flathub", id) => {
             flathub_remote()?;
@@ -1772,9 +1888,14 @@ fn go_query(args: &[&str]) -> Res<Option<Value>> {
     let err = String::from_utf8_lossy(&out.stderr);
     match out.status.success() && err.trim().is_empty() {
         true => serde_json::from_slice(&out.stdout).map(Some).map_err(|e| format!("go list: {e}")),
-        false if err.contains("no matching versions") || err.contains("not found") => Ok(None),
+        false if no_such_module(&err) => Ok(None),
         false => Err(err.trim().to_string()),
     }
+}
+
+/// The proxy has none, or a site that hosts its own import paths answers 404 for one.
+fn no_such_module(err: &str) -> bool {
+    ["no matching versions", "not found", "404 Not Found", "410 Gone"].iter().any(|w| err.contains(w))
 }
 
 /// The module that holds a package path (the longest prefix the go tool finds) and its latest.
@@ -2089,17 +2210,13 @@ const NOISE: &[&str] = &["linux", "unknown", "gnu", "musl", "static", "pc", "tar
 
 /// Pick the release asset for this OS/arch/libc: fewest unexplained name tokens wins,
 /// so `codex-x86_64-unknown-linux-musl.tar.gz` beats `codex-npm-linux-x64-0.1.tgz`.
-fn pick_asset<'a>(assets: &'a [Value], repo: &str) -> Option<&'a Value> {
+fn pick_asset<'a>(assets: &'a [Value], repo: &str, musl: bool) -> Option<&'a Value> {
     let mine = match env::consts::ARCH {
         "x86_64" => ARCHES[0],
         "aarch64" => ARCHES[1],
         _ => &[],
     };
-    pick_asset_for(assets, repo, mine, musl_system())
-}
-
-fn musl_system() -> bool {
-    read_dir(Path::new("/lib")).iter().any(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("ld-musl-")))
+    pick_asset_for(assets, repo, mine, musl)
 }
 
 /// x86-64 microarchitecture level (`amd64-v3`, `x64_v3`, `amd64v3`): 2..=4, else 0 (plain build).
@@ -2400,7 +2517,7 @@ fn install(p: &Pkg, lock: &mut Lock, dir: &Path, label: &str) -> Res<()> {
             }
         }
     }
-    fs::write(dir.join(OK_MARK), tools::marker(store, p, &v)).map_err(|e| e.to_string())
+    Ok(())
 }
 
 /// `<store>/.logs/build-NAME.log` for the install into `<store>/NAME/VERSION` (prune skips dot dirs).
@@ -2601,7 +2718,8 @@ fn extract(file: &Path, into: &Path, name: &str, strip: bool) -> Res<()> {
         run(Command::new("unzip").arg("-q").arg(file).arg("-d").arg(into))?;
     } else if name.ends_with(".tar") || ARCHIVES.iter().any(|e| name.ends_with(e)) {
         let mut tar = Command::new("tar");
-        tar.arg("-xf").arg(file).arg("-C").arg(into);
+        // -o: yours, also when root unpacks it, not the archive's user 1001
+        tar.arg("-oxf").arg(file).arg("-C").arg(into);
         if strip {
             tar.arg("--strip-components=1");
         }
@@ -2609,6 +2727,9 @@ fn extract(file: &Path, into: &Path, name: &str, strip: bool) -> Res<()> {
     } else if name.to_lowercase().ends_with(".appimage") {
         fs::set_permissions(file, fs::Permissions::from_mode(0o755)).map_err(|e| e.to_string())?;
         // the AppImage's own runtime unpacks it, without mounting, so no FUSE is needed
+        if let Some(why) = needs::why_not(file) {
+            return Err(format!("its AppImage {why}"));
+        }
         run(Command::new(file).arg("--appimage-extract").current_dir(into).stdout(std::process::Stdio::null()))?;
         let root = into.join(APPIMAGE_ROOT);
         if !root.join("AppRun").exists() {
@@ -2814,11 +2935,11 @@ fn prune(paths: &Paths, pkgs: &BTreeMap<String, Pkg>, lock: &BTreeMap<String, Lo
             let _ = fs::remove_dir_all(&entry).or_else(|_| fs::remove_file(&entry));
         }
     }
-    // AppImage and Flathub menu entries whose package is gone or is something else now
+    // AppImage, Flathub and Electron menu entries whose package is gone or is something else now
     for f in read_dir(&applications(paths)) {
         let n = f.file_name().unwrap_or_default().to_string_lossy().into_owned();
         let Some(pkg) = n.strip_prefix("grabbit-app-").and_then(|r| r.strip_suffix(".desktop")) else { continue };
-        let keep = lock.get(pkg).is_some_and(|l| [APPIMAGE_RUN, FLATPAK_RUN].iter().any(|f| paths.installed_dir(pkg, l).join(f).exists()));
+        let keep = lock.get(pkg).map(|l| paths.installed_dir(pkg, l)).is_some_and(|d| [APPIMAGE_RUN, FLATPAK_RUN].iter().any(|f| d.join(f).exists()) || electron_app(&d).is_some());
         if !pkgs.contains_key(pkg) || !keep {
             let _ = fs::remove_file(&f);
         }
@@ -2906,6 +3027,43 @@ fn export_flatpak_desktop(paths: &Paths, name: &str, id: &str) -> Res<()> {
             _ => l.to_string(),
         })
         .collect();
+    write_app_desktop(paths, name, &out)
+}
+
+/// The top of an unpacked Electron app: the install dir, or up to two levels down.
+fn electron_app(dir: &Path) -> Option<PathBuf> {
+    let is = |d: &PathBuf| d.join("chrome_100_percent.pak").exists() && ["app", "app.asar"].iter().any(|a| d.join("resources").join(a).exists());
+    let below = |d: &PathBuf| read_dir(d).into_iter().filter(|p| p.is_dir() && !p.is_symlink()).collect::<Vec<_>>();
+    let mut level = vec![dir.to_path_buf()];
+    for _ in 0..3 {
+        if let Some(app) = level.iter().find(|d| is(d)) {
+            return Some(app.clone());
+        }
+        level = level.iter().flat_map(below).collect();
+    }
+    None
+}
+
+/// Electron archives (Kiro and other VS Code relatives) ship no .desktop: one made from what the
+/// app says about itself. An app packed as app.asar gets the entry's name and a theme's icon.
+fn write_electron_desktop(paths: &Paths, name: &str, cmd: &str, app: &Path) -> Res<()> {
+    let inner = app.join("resources/app");
+    let about = |file: &str| fs::read_to_string(inner.join(file)).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()).unwrap_or_default();
+    let (product, package) = (about("product.json"), about("package.json"));
+    // one line each, whatever the app put there
+    let field = |v: &Value| v.as_str().map(|s| s.replace(char::is_control, " ").replace('\\', "\\\\")).filter(|s| !s.trim().is_empty());
+    let title = field(&product["nameLong"]).or(field(&package["productName"])).unwrap_or(name.to_string());
+    let icon = [inner.join("resources/linux/code.png"), app.join("resources/icon.png"), app.join("icon.png"), app.join(format!("{name}.png"))];
+    let icon = icon.iter().find(|f| f.exists()).map_or(name.to_string(), |f| f.display().to_string());
+    let mut out = vec![
+        "[Desktop Entry]".into(),
+        "Type=Application".into(),
+        format!("Name={title}"),
+        format!("Exec={} %U", env_pkg::desktop_exec_path(&paths.bin.join(cmd))),
+        format!("Icon={icon}"),
+        "StartupNotify=true".into(),
+    ];
+    out.extend(field(&product["nameShort"]).map(|c| format!("StartupWMClass={c}")));
     write_app_desktop(paths, name, &out)
 }
 
@@ -3268,9 +3426,17 @@ mod tests {
     }
 
     #[test]
+    fn go_looks_further_up_only_when_there_is_no_module() {
+        for e in ["go: module mvdan.cc/sh/v3/cmd: no matching versions for query \"latest\"", "go: mvdan.cc/sh/v3/cmd@latest: unrecognized import path \"mvdan.cc/sh/v3/cmd\": reading https://mvdan.cc/sh/v3/cmd?go-get=1: 404 Not Found", "reading https://proxy.golang.org/x/@latest: 404 Not Found\n\tserver response: not found: x"] {
+            assert!(no_such_module(e), "{e}");
+        }
+        assert!(!no_such_module("Get \"https://proxy.golang.org/x/@latest\": dial tcp: lookup proxy.golang.org: no such host"));
+    }
+
+    #[test]
     fn picks_plain_linux_asset() {
         let assets = |names: &[&str]| names.iter().map(|n| serde_json::json!({ "name": n })).collect::<Vec<_>>();
-        let pick = |names: &[&str], repo| pick_asset(&assets(names), repo).map(|a| a["name"].as_str().unwrap().to_string());
+        let pick = |names: &[&str], repo| pick_asset(&assets(names), repo, musl_system()).map(|a| a["name"].as_str().unwrap().to_string());
         let codex = [
             "codex-aarch64-unknown-linux-musl.tar.gz",
             "codex-npm-linux-x64-0.171.0.tgz",

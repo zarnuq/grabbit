@@ -56,6 +56,20 @@ fn usage_errors() {
     ]);
 }
 
+#[test]
+fn a_closed_pipe_ends_quietly() {
+    let f = Fixture::new();
+    f.seed();
+    f.manifest("github:\n  demo: o/demo\n");
+    for args in [&["why", "demo"][..], &["list"], &["--help"]] {
+        // `| head` that has already left
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let out = f.command(args).stdout(writer).stderr(std::process::Stdio::piped()).spawn().unwrap().wait_with_output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stderr), "", "{args:?}");
+    }
+}
+
 // ---------- sync --dry-run ----------
 
 #[test]
@@ -98,6 +112,8 @@ fn dry_run_refuses_a_broken_manifest() {
     let f = Fixture::new();
     f.manifest("github:\n  x: { bogus: 1 }\n");
     snap("dry_run_broken_manifest", &f, &[&["sync", "--dry-run"]]);
+    f.manifest("npm:\n  \"@openai/codex\":\n");
+    assert!(failure(&f, &["sync", "--dry-run"]).contains("write codex: \"@openai/codex\""));
 }
 
 // ---------- doctor ----------
@@ -451,6 +467,242 @@ fn x_runs_offline_after_the_store_changes_node() {
     assert!(x().1.starts_with("node 26.1.0: "));
     assert!(f.run(&["sync"]).status.success());
     assert!(!f.path("data/grabbit/node@lts").exists() && x().0);
+}
+
+const GNU: &str = if cfg!(target_arch = "aarch64") { "tool-aarch64-unknown-linux-gnu.tar.gz" } else { "tool-x86_64-unknown-linux-gnu.tar.gz" };
+const MUSL: &str = if cfg!(target_arch = "aarch64") { "tool-aarch64-unknown-linux-musl.tar.gz" } else { "tool-x86_64-unknown-linux-musl.tar.gz" };
+/// A library and a glibc no machine has.
+const NO_LIB: (&str, &str) = ("libgcc_s.so.1", "libnope_.so.1");
+const NEW_GLIBC: (&str, &str) = ("GLIBC_2.34", "GLIBC_2.94");
+const NO_LOADER: (&str, &str) = ("/ld-linux-", "/no-linux-");
+
+#[test]
+fn a_program_that_cant_start_is_not_installed() {
+    for (rename, why) in [
+        (NO_LIB, "can't start here: libnope_.so.1 is missing"),
+        (NEW_GLIBC, "can't start here: it needs GLIBC 2.94, newer than this system's"),
+        (NO_LOADER, "which this system doesn't have"),
+    ] {
+        let f = Fixture::new();
+        if !f.program("bad/tool", &[rename]) {
+            return;
+        }
+        f.manifest("github:\n  tool: me/tool\n");
+        f.fake_github(&[("v1", &[(GNU, "bad")])]);
+        let err = failure(&f, &["sync"]);
+        assert!(err.contains("tool") && err.contains(why), "{err}");
+        assert_eq!(f.tree("data/grabbit/tool"), "(empty)", "nothing of it stays");
+        assert!(!f.path("data/grabbit/bin/tool").is_symlink());
+
+        // an update to it leaves the version that works
+        f.program("good/tool", &[]);
+        f.fake_github(&[("v1", &[(GNU, "good")])]);
+        assert!(f.run(&["sync"]).status.success());
+        f.fake_github(&[("v2", &[(GNU, "bad")]), ("v1", &[(GNU, "good")])]);
+        assert!(failure(&f, &["update"]).contains(why));
+        assert!(f.path("data/grabbit/bin/tool").exists());
+        assert!(fs::read_to_string(f.path("config/grabbit/grabbit.lock")).unwrap().contains("version = \"v1\""));
+    }
+}
+
+#[test]
+fn the_other_libcs_build_is_used_when_the_first_cant_start() {
+    let f = Fixture::new();
+    if !f.program("bad/tool", &[NO_LIB]) {
+        return;
+    }
+    f.program("good/tool", &[]);
+    f.manifest("github:\n  tool: me/tool\n");
+    let lock = || fs::read_to_string(f.path("config/grabbit/grabbit.lock")).unwrap();
+    f.fake_github(&[("v1", &[(GNU, "bad"), (MUSL, "good")])]);
+    assert!(f.run(&["sync"]).status.success());
+    assert!(lock().contains(&format!("https://dl.invalid/v1/{MUSL}")), "{}", lock());
+    assert!(String::from_utf8_lossy(&f.run(&["sync"]).stderr).contains("up to date"));
+    // the next version: straight to the build that worked
+    f.fake_github(&[("v2", &[(GNU, "bad"), (MUSL, "good")])]);
+    fs::remove_file(f.path(&format!("site/v2/{GNU}"))).unwrap();
+    assert!(f.run(&["update"]).status.success());
+    assert!(lock().contains(&format!("https://dl.invalid/v2/{MUSL}")), "{}", lock());
+    // a version without one: back to the build there is
+    f.fake_github(&[("v3", &[(GNU, "good")])]);
+    assert!(f.run(&["update"]).status.success());
+    assert!(lock().contains(&format!("https://dl.invalid/v3/{GNU}")), "{}", lock());
+    // neither starts: the first one's reason
+    let f2 = Fixture::new();
+    f2.program("bad/tool", &[NO_LIB]);
+    f2.program("worse/tool", &[NEW_GLIBC]);
+    f2.manifest("github:\n  tool: me/tool\n");
+    f2.fake_github(&[("v1", &[(GNU, "bad"), (MUSL, "worse")])]);
+    assert!(failure(&f2, &["sync"]).contains("libnope_.so.1 is missing"));
+    // an asset you chose is the one you get
+    f2.program("good/tool", &[]);
+    f2.fake_github(&[("v1", &[(GNU, "bad"), (MUSL, "good")])]);
+    f2.manifest(&format!("github:\n  tool: {{ src: me/tool, asset: {GNU} }}\n"));
+    assert!(failure(&f2, &["sync"]).contains("libnope_.so.1 is missing"));
+}
+
+#[test]
+fn a_part_that_cant_load_is_a_warning() {
+    let f = Fixture::new();
+    if !f.program("pack/bin/tool", &[]) {
+        return;
+    }
+    f.program("pack/lib/helper", &[NO_LIB]);
+    f.program("pack/lib/extension.so", &[NEW_GLIBC]);
+    // what a package brings itself, another libc's or CPU's build, and what only looks like a program
+    f.program("pack/lib/bundled", &[("libm.so.6", "libq.so.6")]);
+    f.write("pack/lib/libq.so.6", "");
+    f.program("pack/musl/helper", &[("libc.so.6", "libc.musl"), ("libm.so.6", "libz.so.9")]);
+    f.program("pack/odd/helper", &[("libm.so.6", "libz.so.9")]);
+    let odd = f.path("pack/odd/helper");
+    let mut bytes = fs::read(&odd).unwrap();
+    bytes[18] = 0xf3; // RISC-V
+    fs::write(&odd, bytes).unwrap();
+    f.program("pack/lib/libplugin.so", &[("libm.so.6", "libz.so.9")]);
+    f.write("pack/lib/libtext.so", "INPUT(libc.so.6)\n");
+    f.manifest("github:\n  tool: me/tool\n");
+    f.fake_github(&[("v1", &[(GNU, "pack")])]);
+    let out = f.run(&["sync"]);
+    let err = String::from_utf8_lossy(&out.stderr).into_owned();
+    let note = "a part of it (extension.so, helper) won't work: libnope_.so.1 is missing; it needs GLIBC 2.94, newer than this system's";
+    assert!(out.status.success() && err.contains(note), "{err}");
+    let doctor = String::from_utf8_lossy(&f.run(&["doctor"]).stdout).into_owned();
+    assert!(doctor.contains(&format!("warning  tool: {note}")), "{doctor}");
+}
+
+#[test]
+fn a_script_for_a_program_that_cant_start_is_a_warning() {
+    let f = Fixture::new();
+    if !f.program("pack/lib/tool", &[NO_LIB]) {
+        return;
+    }
+    f.executable("pack/bin/tool", "#!/bin/sh\nexec ../lib/tool\n");
+    f.manifest("github:\n  tool: me/tool\n  odd: me/tool\n");
+    f.fake_github(&[("v1", &[(GNU, "pack")])]);
+    let err = String::from_utf8_lossy(&f.run(&["sync"]).stderr).into_owned();
+    assert!(err.contains("! tool can't start here: libnope_.so.1 is missing"), "{err}");
+    // a copy that does start (the other libc's, say) is the one the script picks
+    f.program("pack/other/tool", &[]);
+    f.fake_github(&[("v2", &[(GNU, "pack")])]);
+    assert!(!String::from_utf8_lossy(&f.run(&["update", "tool"]).stderr).contains("can't start"));
+    // its own command as an interpreter
+    f.executable("pack/bin/tool", "#!/usr/bin/env tool\n");
+    f.fake_github(&[("v2b", &[(GNU, "pack")])]);
+    assert!(!String::from_utf8_lossy(&f.run(&["update", "tool"]).stderr).contains("won't work"));
+    // an interpreter this machine lacks
+    f.executable("pack/bin/tool", "#!/usr/bin/env nope-lang\n");
+    f.fake_github(&[("v3", &[(GNU, "pack")])]);
+    let err = String::from_utf8_lossy(&f.run(&["update", "tool"]).stderr).into_owned();
+    assert!(err.contains("a part of it (tool) won't work: it needs nope-lang, which isn't installed"), "{err}");
+}
+
+#[test]
+fn a_node_that_cant_start_says_what_it_misses() {
+    let f = Fixture::new();
+    fake_node_site(&f, &["24.1.0"]);
+    let arch = if cfg!(target_arch = "aarch64") { "arm64" } else { "x64" };
+    let top = format!("node-v26.1.0-linux-{arch}");
+    fake_node_site(&f, &["24.1.0", "26.1.0"]);
+    if !f.program(&format!("build/{top}/bin/node"), &[NO_LIB]) {
+        return;
+    }
+    let tar = f.path(&format!("site/{top}.tar.gz"));
+    assert!(Command::new("tar").arg("-czf").arg(&tar).arg("-C").arg(f.path("build")).arg(&top).status().unwrap().success());
+    let sum = String::from_utf8(Command::new("sha256sum").arg(&tar).output().unwrap().stdout).unwrap();
+    f.write("site/v26.1.0.sums", &format!("{}  {top}.tar.gz\n", sum.split(' ').next().unwrap()));
+    // Debian's package manager names the package
+    f.executable("commands/apt-cache", "#!/bin/sh\n[ \"$2\" = libnope-1 ] && echo Package: libnope-1\n");
+    for other in ["dnf", "apk", "pacman"] {
+        f.executable(&format!("commands/{other}"), "#!/bin/sh\nexit 1\n");
+    }
+    f.manifest("npm:\n  demo:\n");
+    let err = failure(&f, &["sync"]);
+    assert!(err.contains("node@lts") && err.contains("can't start here: libnope_.so.1 is missing (install libnope-1 with apt)"), "{err}");
+    assert!(err.contains("✗ demo needs node@lts, which failed") && err.contains("failed: node@lts, and 1 that need what failed"), "{err}");
+    assert!(!f.path("data/grabbit/bin/demo").is_symlink());
+    // an older line that runs here is the way out
+    f.manifest("toolchains: { node: \"24\" }\nnpm:\n  demo:\n");
+    assert!(f.run(&["sync"]).status.success());
+    assert!(stdout(&f, "demo").starts_with("node 24.1.0: "));
+}
+
+#[test]
+fn an_appimage_that_cant_start_says_why() {
+    let f = Fixture::new();
+    if !f.program("bad/tool", &[NO_LOADER]) {
+        return;
+    }
+    f.manifest("appimage:\n  tool: me/tool\n");
+    f.fake_github(&[("v1", &[("tool.AppImage", "bad")])]);
+    fs::copy(f.path("bad/tool"), f.path("site/v1/tool.AppImage")).unwrap();
+    let err = failure(&f, &["sync"]);
+    assert!(err.contains("its AppImage can't start here: it asks for the loader"), "{err}");
+    // the one inside: libraries the image carries count as there
+    let image = |lib: &str| f.executable("site/v1/tool.AppImage", &format!("#!/bin/sh\nmkdir -p squashfs-root/lib\ncp {} squashfs-root/AppRun\ntouch squashfs-root/lib/{lib}\n", f.path("inner/tool").display()));
+    f.program("inner/tool", &[NO_LIB]);
+    image("libother.so.1");
+    assert!(failure(&f, &["sync"]).contains("tool can't start here: libnope_.so.1 is missing"));
+    image("libnope_.so.1");
+    assert!(f.run(&["sync"]).status.success());
+}
+
+#[test]
+fn x_keeps_running_the_version_that_starts() {
+    let f = Fixture::new();
+    if !f.program("bad/tool", &[NO_LIB]) {
+        return;
+    }
+    f.executable("good/tool", "#!/bin/sh\necho works\n");
+    f.manifest("{}\n");
+    f.fake_github(&[("v1", &[(GNU, "good")])]);
+    let x = || {
+        let out = f.run(&["x", "github:me/tool"]);
+        (String::from_utf8_lossy(&out.stdout).trim().to_string(), String::from_utf8_lossy(&out.stderr).into_owned())
+    };
+    assert_eq!(x().0, "works");
+    // a day later there is a version that can't start: said once, not downloaded on every run
+    f.fake_github(&[("v2", &[(GNU, "bad")])]);
+    let path = f.path("data/grabbit/.x/x.lock");
+    let lock = fs::read_to_string(&path).unwrap();
+    let old: String = lock.lines().map(|l| if l.starts_with("resolved") { "resolved = 1\n".into() } else { format!("{l}\n") }).collect();
+    fs::write(&path, old).unwrap();
+    let (out, err) = x();
+    assert!(out == "works" && err.contains("libnope_.so.1 is missing") && err.contains("running the copy from an earlier run"), "{err}");
+    let (out, err) = x();
+    assert!(out == "works" && !err.contains("libnope_"), "{err}");
+}
+
+#[test]
+fn an_electron_app_gets_a_menu_entry() {
+    let f = Fixture::new();
+    f.executable("app/Tool/bin/tool", "#!/bin/sh\n");
+    f.write("app/Tool/chrome_100_percent.pak", "");
+    f.write("app/Tool/resources/app/product.json", r#"{"nameLong":"The Tool\nExec=evil","nameShort":"Tool"}"#);
+    f.write("app/Tool/resources/app/resources/linux/code.png", "");
+    f.manifest("github:\n  tool: me/tool\n");
+    f.fake_github(&[("v1", &[(GNU, "app")])]);
+    assert!(f.run(&["sync"]).status.success());
+    let entry = f.path("data/applications/grabbit-app-tool.desktop");
+    let root = f.path("data/grabbit").display().to_string();
+    assert_eq!(fs::read_to_string(&entry).unwrap(), format!(
+        "[Desktop Entry]\nType=Application\nName=The Tool Exec=evil\nExec={root}/bin/tool %U\nIcon={root}/tool/v1/Tool/resources/app/resources/linux/code.png\nStartupNotify=true\nStartupWMClass=Tool\n"));
+    f.manifest("{}\n");
+    assert!(f.run(&["sync"]).status.success());
+    assert!(!entry.exists(), "it goes with the package");
+}
+
+#[test]
+fn doctor_finds_what_stopped_working() {
+    let f = Fixture::new();
+    let file = f.install("tool", "1", "tool");
+    f.manifest("github:\n  tool: me/tool\n");
+    if !f.program(file.strip_prefix(&f.0).unwrap().to_str().unwrap(), &[NO_LIB]) {
+        return;
+    }
+    // a system update took a library away
+    let out = f.run(&["doctor"]);
+    let text = String::from_utf8_lossy(&[out.stdout, out.stderr].concat()).into_owned();
+    assert!(!out.status.success() && text.contains("tool can't start here: libnope_.so.1 is missing"), "{text}");
 }
 
 /// A uv that makes venvs and Pythons out of shell scripts and logs what it was asked.

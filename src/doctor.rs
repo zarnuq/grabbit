@@ -170,6 +170,11 @@ pub(super) fn run(paths: &Paths, pkgs: &BTreeMap<String, Pkg>, envs: &[env_pkg::
             if store_idle && (!artifact.join(OK_MARK).is_file() || tools::broken(pkg, &artifact)) {
                 findings.issue(format!("{name}: locked artifact {} is missing or incomplete", entry.version), "run grabbit sync");
             } else if store_idle && let Ok(commands) = crate::bins(name, pkg, &artifact) {
+                let needs = crate::look(name, pkg, &artifact);
+                match needs.unusable() {
+                    Some(why) => findings.issue(format!("{name} {why}"), "install what it needs, or hold an older version that runs here"),
+                    None => needs.notes().iter().for_each(|n| println!("warning  {name}: {n}")),
+                }
                 expected_commands.extend(commands.into_iter()
                     .filter(|(cmd, target)| !matches!(cmd.as_str(), "" | "." | "..") && !cmd.contains('/') && target.is_file())
                     .map(|(cmd, _)| cmd));

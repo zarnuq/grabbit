@@ -25,7 +25,11 @@ install -m755 target/release/grabbit ~/.local/bin/grabbit   # clippy and test do
 - Tests: `tests/cli.rs` snapshots whole CLI transcripts (`tests/snapshots/`, insta), unit and
   property tests live in `src/` (`src/snapshots/` holds the rendered env config), and
   `tests/env_live.rs` builds a real Alpine env (`#[ignore]`). `cargo vtest` prints every
-  transcript, `cargo livetest` runs the live tier. After a deliberate output change rerun with
+  transcript, `cargo livetest` runs the live tier. `cargo manytest [DISTRO]` (`tests/many_live.rs`)
+  installs the ~150 packages of `tests/many.yaml` in bare Ubuntu, Debian 12, Fedora, Arch and
+  Alpine images, starts every command and compares that with what `src/needs.rs` said: run it
+  after changing needs.rs, the asset picker or a source's install (several GB, about 25 min for all
+  five; logs in `target/tmp/many/`). After a deliberate output change rerun with
   `INSTA_UPDATE=always` and read the snapshot diff: a `rendered_config_snapshot` change
   rebuilds every user's environments. Shared fixture: `tests/common/mod.rs`.
 - Verify through the real entry point (`grabbit sync`, `grabbit env <name> ...`), not only
@@ -131,12 +135,30 @@ install -m755 target/release/grabbit ~/.local/bin/grabbit   # clippy and test do
   `listed` reads the `toolchains:` section; `fill_in` (end of `load_manifest`, and in `x`) sets
   `Pkg.runtime` and adds the unlisted ones as `Names::Hidden` (no commands, left out of `check`).
   `sync` runs in stages (`stage`: uv, the other toolchains, everything else), each prepared and
-  committed before the next. `commit_one` points `<store>/.tools/KEY` at the version; venvs and
-  npm shims name that link, so a patch release needs no rebuild. `Lock.built_on` (`node@lts 24`)
-  is what an install is tied to: another Node major, Python minor or key reinstalls it at the
-  same version. None = installed before this existed, or on the system's python: left alone.
+  committed before the next. `commit_one` points `<store>/.tools/KEY` and `.tools/KEY-LINE`
+  (`node@lts-24`; LINE = Node major, Python minor: `line`) at the version. Venvs and npm shims
+  name the KEY-LINE link, so a patch release moves it and needs no rebuild; a new line gets its
+  own link, and the old link plus its store dir stay while an installed entry or one under `.x`
+  runs on it (`tools::prune`, then `prune` keeps what `linked` returns). What an install runs on
+  is in its marker (`OK_MARK`, written by `marker`): a toolchain's version, or the KEY-LINE name.
+  `moved` compares that with `runs_on` and reinstalls at the same version (a `libs` list
+  re-resolves). An empty marker = the system's python or node: npm is left alone until its next
+  version, pypi moves when the entry gets a `python:`. `will_move` is the dry run's `moved`;
+  `broken` spots a deleted toolchain; `for_here` swaps a lock URL from another CPU or libc.
   npm commands are `shims/` scripts that exec grabbit's node (`node_flags` reads the shebang) and
   append it to PATH. uv always runs in the store, so no project's uv.toml or pyproject applies.
+- `src/needs.rs`: what an install misses on this machine. `look` asks each program's own loader
+  (glibc: `LD_TRACE_LOADED_OBJECTS=1`, the file started directly so NixOS's stub or nix-ld answers;
+  musl: `LOADER --list`), never a list of libraries, and `provider` asks dnf/apk/pacman/apt who has
+  one. No program may run: a loader without a listing mode, or from inside the store, is not asked.
+  `dead` commands are certain; `wrapped` (a script named like a program that can't start) and
+  `parts` (programs, Python and Node extensions; `lib*.so` only through what links to it) are
+  warnings. `install_working` (main.rs) runs it after `install`: when no command starts it tries
+  `other_build` (the release's other libc, only if grabbit picked the asset), else deletes the
+  install and fails, so an update keeps the old version. It writes `OK_MARK` only after the look. A
+  lock whose URL is a musl build makes the next resolve prefer musl. `Prepared.notes` are the `!`
+  lines; `doctor` runs `look` again. A toolchain that fails is one line for all its dependents
+  (`waiting` in `sync`).
 - `src/history.rs`: `record` (called in `sync` after the lock is saved, before `prune`) saves a
   changed lock as `<store>/.history/N.lock`, last `options: keep:` (default `KEEP`, 1); `kept_dirs` is what `prune` and the
   dry-run keep for those. `rollback` passes the merged generation to `sync` as `pins`, which
@@ -144,8 +166,9 @@ install -m755 target/release/grabbit ~/.local/bin/grabbit   # clippy and test do
 - `src/x.rs`: `grabbit x`, split off in `cli()` before argument parsing (args reach the command
   unparsed). Installs through `prepare_one` with a `Paths` whose store is `<store>/.x`, its own
   `x.lock` and `.lock` guard (not the store's write guard, so it runs during a sync); `x::prune`
-  runs at the end of `sync`. Its toolchains are `.x/.tools/KEY` links, to the store's when it has
-  one, else to x's own copy (`provide`); `tools::find` falls back to them for `check`, `versions`
+  runs near the end of `sync`, before `tools::prune`, because its links keep store toolchains
+  alive. Its toolchains are `.x/.tools/` links, to the store's own links when it has one, else to
+  x's own copy (`provide`); `tools::find` falls back to them for `check`, `versions`
   and `add` before a first sync, and looks before it takes the `.x` lock, which a run holds. `versions`/`print_versions` (main.rs) share the per-source version
   lists with hold-prefix resolution (`releases`, `npm_versions`, `go_module`, ...).
 - `src/list.rs`: `grabbit list` (one mise-style table: Package, Version, Source, Requested) and `info`, read-only like `why`.
@@ -181,7 +204,8 @@ install -m755 target/release/grabbit ~/.local/bin/grabbit   # clippy and test do
   `extract` with its own `--appimage-extract` into `squashfs-root/`, run through the
   `appimage-run` sh launcher (sets APPDIR). `export_appimage_desktop` writes
   `applications/grabbit-app-<name>.desktop` (Exec = profile bin, Icon = bundled file);
-  `prune` removes entries whose package is gone. Search reads AppImageHub's `feed.json`
+  `prune` removes entries whose package is gone. An unpacked Electron app (`electron_app`) gets
+  one too, written from its product.json/package.json (`write_electron_desktop`). Search reads AppImageHub's `feed.json`
   (cached a day, GitHub-linked apps only, HTML stripped); `add appimage:OWNER/REPO` writes
   an `appimage:` entry via `add_keyed_to_yaml`, named by `appimage_key` (AppImageHub's app name, else the repo's).
 - Flathub: the `flathub:` section (src `flathub:APP.ID`, checked by `flathub_id_ok`) shells out to the

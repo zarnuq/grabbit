@@ -3,3 +3,5 @@
 vtest = "test -- --show-output"
 # the real environment builds: network, bwrap, subordinate ids, about a minute
 livetest = "test --test env_live -- --ignored --nocapture"
+# ~150 real packages in bare images of five distros, every command started: several GB, minutes
+manytest = "test --release --test many_live -- --ignored --nocapture --test-threads=3"

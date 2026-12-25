@@ -65,7 +65,7 @@ kali:                                 # an environment; the kali module sets ima
 | `gem` | gem name | `gem install --install-dir` into its own dir; only the gem's own executables go on `PATH`, through shims that set `GEM_HOME` |
 | `feed` | an `https://` URL | whatever the feed points at (see below) |
 
-How a release asset is picked: it must name Linux and no other OS or arch. The name that best fits your arch and libc wins: fewest unexplained words, then your arch named. On a musl system that is a musl build, or an unlabelled one when there is none, never a glibc (`gnu`) build; on glibc a glibc build beats a musl one. A plain x86-64 build beats one for a microarchitecture level (`amd64-v3` needs a newer CPU); with only levels on offer, the lowest wins. A tarball beats a `.zip` of the same build, and `.7z` files are never picked. When the guess is wrong, set `asset`.
+How a release asset is picked: it must name Linux and no other OS or arch. The name that best fits your arch and libc wins: fewest unexplained words, then your arch named. On a musl system that is a musl build, or an unlabelled one when there is none, never a glibc (`gnu`) build; on glibc a glibc build beats a musl one. A plain x86-64 build beats one for a microarchitecture level (`amd64-v3` needs a newer CPU); with only levels on offer, the lowest wins. A tarball beats a `.zip` of the same build, and `.7z` files are never picked. If the build it picked can't start on your system, the release's other libc gets a try (see [Missing libraries](Installation.md#missing-libraries)). When the guess is wrong, set `asset`.
 
 ## Options
 

@@ -18,7 +18,8 @@ fedora:
   packages:
     btop:
 
-# any other name picks a module (or sets backend/image/sources itself)
+# any other name picks a module (or sets backend/image/sources itself), so one distro can be
+# there twice: void: and tools:, or kali: and pentest: with module: kali
 tools:
   module: void
   packages:

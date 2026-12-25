@@ -18,6 +18,7 @@ use std::process::Command;
 use serde_json::Value;
 use serde_norway::Value as Yaml;
 
+use crate::needs::CANT;
 use crate::{Hold, Lock, OK_MARK, PYTHON, Paths, Pkg, Res, checksum_for, curl, json, newest_held, read_dir, run, text, version_key, x};
 
 pub const SECTION: &str = "toolchains";
@@ -160,9 +161,13 @@ pub fn at(store: &Path, key: &str) -> Option<PathBuf> {
     Some(link(store, key)).filter(|l| l.join(OK_MARK).is_file())
 }
 
+pub fn not_installed(key: &str) -> String {
+    format!("{key} is not installed (grabbit sync fetches it)")
+}
+
 fn need(store: &Path, key: Option<&str>) -> Res<PathBuf> {
     let key = key.ok_or("no toolchain chosen for this entry")?;
-    at(store, key).ok_or(format!("{key} is not installed (grabbit sync fetches it)"))
+    at(store, key).ok_or_else(|| not_installed(key))
 }
 
 /// The version an install's marker names.
@@ -376,7 +381,7 @@ fn python_versions() -> Res<Vec<String>> {
     Ok(list.iter().filter(|p| p["implementation"] == "cpython" && p["variant"] == "default").filter_map(|p| p["version"].as_str().map(String::from)).collect())
 }
 
-const UV: &str = "github:astral-sh/uv";
+pub const UV: &str = "github:astral-sh/uv";
 
 /// Every version `grabbit versions toolchains:TOOL` lists.
 pub fn versions(key: &str) -> Res<Vec<String>> {
@@ -390,7 +395,7 @@ pub fn versions(key: &str) -> Res<Vec<String>> {
 }
 
 /// The newest version KEY takes, with its download and the hash its publisher lists.
-pub fn resolve(key: &str) -> Res<Lock> {
+pub fn resolve(key: &str, musl: bool) -> Res<Lock> {
     let (tool, want) = key.split_once('@').ok_or(format!("{key:?} is not a toolchain"))?;
     let none = || format!("no {tool} release for {want} (grabbit versions {SECTION}:{tool} lists them)");
     let lock = |version, url, hash| Lock { version, url, hash, ..Default::default() };
@@ -414,7 +419,7 @@ pub fn resolve(key: &str) -> Res<Lock> {
         "python" => Ok(lock(newest(want, &python_versions()?).ok_or_else(none)?, None, None)),
         "uv" => {
             let hold = (want != "latest").then(|| Hold::Prefix(want.into()));
-            let uv = crate::resolve(&Pkg { src: UV.into(), hold, ..Default::default() })?;
+            let uv = crate::resolve_for(&Pkg { src: UV.into(), hold, ..Default::default() }, musl)?;
             match uv.hash {
                 Some(_) => Ok(uv),
                 None => Err(format!("uv {} has no published checksum", uv.version)),
@@ -431,9 +436,10 @@ pub fn for_here(p: &Pkg, lock: &Lock) -> Res<Option<Lock>> {
     let fits = match tool_of(key) {
         "node" => url.ends_with(&format!("-{}.tar.gz", node_builds()?.1)),
         "go" => url.ends_with(&format!(".linux-{}.tar.gz", arch("amd64", "arm64")?)),
-        _ => url.contains(std::env::consts::ARCH) && url.contains("musl") == crate::musl_system(),
+        // uv's musl build is static: it fits everywhere
+        _ => url.contains(std::env::consts::ARCH) && (url.contains("musl") || !crate::musl_system()),
     };
-    if fits { Ok(None) } else { resolve(&format!("{}@{}", tool_of(key), lock.version)).map(Some) }
+    if fits { Ok(None) } else { resolve(&format!("{}@{}", tool_of(key), lock.version), crate::musl_system()).map(Some) }
 }
 
 /// Install Python VERSION into `dir` with uv; `dir/python` is the installation.
@@ -530,12 +536,20 @@ pub fn install_venv(store: &Path, p: &Pkg, pins: Option<&[String]>, package: &st
 /// A libs list resolved together: `name==version` for each distribution it needs.
 pub fn resolve_libs(p: &Pkg, libs: &[String]) -> Res<Vec<String>> {
     let paths = Paths::new()?;
-    let mut uv = uv_for(&paths.store, p.uv.as_deref()).or_else(|_| uv_for_queries(&paths))?;
+    // (a uv that can't start here is one error, the toolchain's own)
+    let mut uv = uv_for(&paths.store, p.uv.as_deref()).or_else(|e| uv_for_queries(&paths).map_err(|q| if q.contains(CANT) { e } else { q }))?;
     uv.args(["pip", "compile", "-q", "--no-header", "--no-annotate", "--python"]).arg(python_for(&paths.store, p)?).arg("-");
     let out = crate::run_with_input(&mut uv, Some(&libs.join("\n")))?;
     let mut pins: Vec<String> = out.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).map(String::from).collect();
     pins.sort_by_key(|p| p.to_lowercase());
     Ok(pins)
+}
+
+/// A toolchain's own programs, listed or not.
+pub fn programs(p: &Pkg, dir: &Path) -> Vec<(String, PathBuf)> {
+    let mut all = bins(&package(p.kind().1, Names::Plain), dir);
+    all.retain(|(_, f)| !f.parent().is_some_and(|d| d.ends_with("shims")));
+    all
 }
 
 /// The commands a listed toolchain links.

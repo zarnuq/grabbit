@@ -39,7 +39,7 @@ pypi:
   python: { libs: [requests, rich], python: "3.13" }   # a libs venv too
 ```
 
-grabbit fetches that Python if `toolchains:` doesn't list it. Without `python:`, a venv uses your system's `/usr/bin/python3`, or the newest Python grabbit can fetch when there is none. Changing it installs the package again.
+grabbit fetches that Python if `toolchains:` doesn't list it. Without `python:`, a venv uses your system's `/usr/bin/python3`, or the newest Python grabbit can fetch when there is none. Changing it installs the package again at the version it had; a `libs` list is resolved again for the new Python.
 
 ## Running an older project
 
@@ -55,7 +55,7 @@ grabbit fetches that Python if `toolchains:` doesn't list it. Without `python:`,
 
 - `grabbit update` moves toolchains with everything else; `grabbit update toolchains` moves only them. Security fixes for them arrive that way, not through your distro.
 - A plain `sync` keeps the locked versions, like any package.
-- A patch release (Node 24.1 to 24.2, Python 3.12.15 to 3.12.16) carries on under the packages that use it. A new Node major or Python minor version installs those packages again, at the version they had.
+- A patch release (Node 24.1 to 24.2, Python 3.12.15 to 3.12.16) carries on under the packages that use it. A new Node major or Python minor version installs those packages again, at the version they had. One that fails to install keeps running on the old toolchain, which stays until nothing uses it.
 - `grabbit check` lists newer versions of the ones you listed. The others show in `grabbit list` as `automatic`.
 - When nothing needs one any more, `sync` removes it.
 
@@ -65,7 +65,9 @@ grabbit fetches that Python if `toolchains:` doesn't list it. Without `python:`,
 - **`npm install -g`** with a listed Node goes to `~/.local`, unless your `.npmrc` sets a prefix. A package under `npm:` is the better place: it survives a reinstall.
 - **yarn and pnpm:** add them under `npm:`.
 - **Tools that run `go` themselves** (gopls, goreleaser) need it on `PATH`: list `go:` under `toolchains`.
-- **Package indexes:** uv doesn't read `pip.conf`. Set a private index in `~/.config/uv/uv.toml` or `UV_DEFAULT_INDEX`.
-- **Where they come from:** nodejs.org, go.dev and uv's GitHub releases, each checked against the hash published there; Pythons are uv's own builds, which uv checks. On a musl system (Alpine), Node comes from unofficial-builds.nodejs.org and needs `libstdc++` installed.
+- **Package indexes:** uv doesn't read `pip.conf`. Set a private index in `~/.config/uv/uv.toml`, `/etc/uv/uv.toml` or `UV_DEFAULT_INDEX`; a `uv.toml` anywhere else is ignored.
+- **Where they come from:** nodejs.org, go.dev and uv's GitHub releases, each checked against the hash published there; Pythons are uv's own builds, which uv checks. On a musl system (Alpine), Node comes from unofficial-builds.nodejs.org.
+- **Libraries:** Node needs `libstdc++`, and from Node 26 `libatomic`, from your system. If one is missing, `sync` says which package to install (see [Missing libraries](Installation.md#missing-libraries)); an older line such as `node: "24"` is the other way out.
+- **NixOS** can't start Node or uv's Pythons until its configuration has `programs.nix-ld.enable = true;`. Go and uv work without it.
 - **Installs from before grabbit fetched its own** keep using your system's Node or Python until their next update.
 - **`grabbit x`** uses the same toolchains, or fetches its own when packages.yaml needs none.

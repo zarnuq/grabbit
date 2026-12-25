@@ -13,6 +13,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
+use crate::needs::CANT;
 use crate::{FORGES, Lock, OK_MARK, Paths, Pkg, Prepared, Res, help, prepare_one, publish_link, read_dir, source_id_ok, tools, ui};
 
 /// zq: fixed ages; an `options:` setting is the upgrade path if they ever need tuning.
@@ -142,12 +143,17 @@ fn refresh(xpaths: &Paths, key: &str, pkg: &Pkg, entries: &mut Entries) -> Res<P
         // offline: what an earlier run installed still runs, and the next run tries again
         Err(e) if let Some(o) = old && let dir = xpaths.installed_dir(key, &o.lock) && dir.join(OK_MARK).exists() && !tools::broken(pkg, &dir) => {
             eprintln!("{} {}: {e}; running the copy from an earlier run", ui::yellow("warning:"), pkg.src);
-            (Prepared { want: o.lock.clone(), dir, replacement: false, held: false }, o.resolved)
+            // a version that can't start here is no better on the next run: that waits a day too
+            let resolved = if e.starts_with(CANT) { now() } else { o.resolved };
+            (Prepared { want: o.lock.clone(), dir, replacement: false, held: false, notes: vec![] }, resolved)
         }
         r => (r?, if stale { now() } else { old.map_or(now(), |e| e.resolved) }),
     };
     if old.is_none_or(|o| o.lock.version != prepared.want.version) {
         eprintln!("{}", ui::step(format!("{} {}", pkg.src, prepared.want.version)));
+    }
+    for n in &prepared.notes {
+        eprintln!("{} {}: {n}", ui::yellow("warning:"), pkg.src);
     }
     entries.insert(key.to_string(), Entry { resolved, lock: prepared.want.clone() });
     save(&xpaths.store, entries)?;

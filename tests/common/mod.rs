@@ -17,8 +17,11 @@ pub struct Fixture(pub PathBuf);
 
 impl Fixture {
     pub fn new() -> Self {
+        Self::under(&std::env::temp_dir())
+    }
+
+    pub fn under(base: &Path) -> Self {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
-        let base = std::env::temp_dir();
         let root = loop {
             let n = NEXT.fetch_add(1, Ordering::Relaxed);
             let path = base.join(format!("grabbit-test-{}-{n}", std::process::id()));
@@ -51,6 +54,44 @@ impl Fixture {
         fs::set_permissions(self.0.join(path), fs::Permissions::from_mode(0o755)).unwrap();
     }
 
+    /// A real program at PATH: a copy of grabbit whose loader is asked for other names (OLD to NEW,
+    /// of one length), so it needs what this machine doesn't have. False when the tests are built
+    /// without a dynamic libc, where there is nothing to patch.
+    pub fn program(&self, path: &str, renames: &[(&str, &str)]) -> bool {
+        let mut bytes = fs::read(env!("CARGO_BIN_EXE_grabbit")).unwrap();
+        for (old, new) in renames {
+            assert_eq!(old.len(), new.len());
+            let at: Vec<usize> = bytes.windows(old.len()).enumerate().filter(|(_, w)| *w == old.as_bytes()).map(|(i, _)| i).collect();
+            if at.is_empty() {
+                return false;
+            }
+            at.into_iter().for_each(|i| bytes[i..i + old.len()].copy_from_slice(new.as_bytes()));
+        }
+        self.executable(path, "");
+        fs::write(self.0.join(path), bytes).unwrap();
+        true
+    }
+
+    /// Serve api.github.com and its downloads from files: me/tool, its newest release first, each
+    /// (tag, [(asset, a directory of the fixture it packs)]).
+    pub fn fake_github(&self, releases: &[(&str, &[(&str, &str)])]) {
+        let list: Vec<String> = releases.iter().map(|(tag, assets)| {
+            let assets: Vec<String> = assets.iter().map(|(name, dir)| {
+                self.write(&format!("site/{tag}/{name}"), "");
+                assert!(Command::new("tar").arg("-czf").arg(self.path(&format!("site/{tag}/{name}"))).arg("-C").arg(self.path(dir)).arg(".").status().unwrap().success());
+                format!(r#"{{"name":"{name}","browser_download_url":"https://dl.invalid/{tag}/{name}"}}"#)
+            }).collect();
+            format!(r#"{{"tag_name":"{tag}","assets":[{}]}}"#, assets.join(","))
+        }).collect();
+        self.write("site/latest", &list[0]);
+        self.write("site/releases", &format!("[{}]", list.join(",")));
+        self.executable("commands/curl", &format!(
+            "#!/bin/sh\nfor a; do case $a in https://*) url=$a ;; esac; done\nwhile [ $# -gt 1 ]; do [ \"$1\" = -o ] && out=$2; shift; done\n\
+             case $url in https://dl.invalid/*) file=${{url#https://dl.invalid/}} ;; */releases/latest) file=latest ;; */releases\\?*) file=releases ;; esac\n\
+             file={}/$file\n[ -f \"$file\" ] || exit 22\nif [ -n \"$out\" ]; then cp \"$file\" \"$out\"; else cat \"$file\"; fi\n",
+            self.path("site").display()));
+    }
+
     /// A fake `unshare` that runs its command directly: these tests need no namespaces, and
     /// CI's util-linux 2.39 can't build grabbit's ID map.
     pub fn fake_unshare(&self) {
@@ -81,20 +122,23 @@ impl Fixture {
         self.install("demo", "1", "demo")
     }
 
-    pub fn run(&self, args: &[&str]) -> Output {
+    pub fn command(&self, args: &[&str]) -> Command {
         let mut path = vec![self.0.join("commands"), self.0.join("data/grabbit/bin")];
         path.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
-        let out = Command::new(env!("CARGO_BIN_EXE_grabbit"))
-            .args(args)
+        let mut c = Command::new(env!("CARGO_BIN_EXE_grabbit"));
+        c.args(args)
             .env("PATH", std::env::join_paths(path).unwrap())
             .env("HOME", &self.0)
             .env("XDG_CONFIG_HOME", self.0.join("config"))
             .env("XDG_DATA_HOME", self.0.join("data"))
             .env("XDG_BIN_HOME", self.0.join("legacy-bin"))
             .env("NO_COLOR", "1")
-            .env_remove("GITHUB_TOKEN")
-            .output()
-            .unwrap();
+            .env_remove("GITHUB_TOKEN");
+        c
+    }
+
+    pub fn run(&self, args: &[&str]) -> Output {
+        let out = self.command(args).output().unwrap();
         eprintln!("{}", self.render(args, &out, false));
         out
     }

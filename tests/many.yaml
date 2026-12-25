@@ -1,0 +1,159 @@
+# What tests/many_live.rs installs in every distro: popular tools from each source that needs no
+# compiler. At most ~50 from GitHub: its API allows 60 requests an hour without a token.
+npm:
+  prettier:
+  eslint:
+  typescript:
+  tsx:
+  esbuild:
+  biome: "@biomejs/biome"
+  vite:
+  rollup:
+  terser:
+  sass:
+  tailwindcss: "@tailwindcss/cli"
+  pnpm:
+  yarn:
+  nodemon:
+  pm2:
+  http-server:
+  serve:
+  json-server:
+  npm-check-updates:
+  rimraf:
+  zx:
+  turbo:
+  nx:
+  claude-code: "@anthropic-ai/claude-code"
+  codex: "@openai/codex"
+  gemini-cli: "@google/gemini-cli"
+  vercel:
+  wrangler:
+  typescript-language-server:
+  vscode-langservers-extracted:
+  bash-language-server:
+  yaml-language-server:
+  pyright:
+  svelte-language-server:
+  intelephense:
+  stylelint:
+  markdownlint-cli2:
+  jest:
+  mocha:
+  snyk:
+  mermaid-cli: "@mermaid-js/mermaid-cli"
+  playwright:
+  lighthouse:
+  tree-sitter-cli:
+  bw: "@bitwarden/cli"
+  ast-grep: "@ast-grep/cli"
+  oxlint:
+  dprint:
+  lightningcss-cli:
+  sharp-cli:
+  swc: "@swc/cli"
+  concurrently:
+  opencode-ai:
+pypi:
+  httpie:
+  black:
+  ruff:
+  mypy:
+  pylint:
+  isort:
+  poetry:
+  pdm:
+  hatch:
+  pipenv:
+  tox:
+  nox:
+  pre-commit:
+  cookiecutter:
+  yt-dlp:
+  ansible-core:
+  awscli:
+  litecli:
+  pgcli:
+  ipython:
+  visidata:
+  glances:
+  sqlfluff:
+  yamllint:
+  semgrep:
+  csvkit:
+  asciinema:
+  twine:
+  scrapy:
+  mkdocs:
+  sphinx:
+  codespell:
+  cmake:
+  ninja:
+  meson:
+  conan:
+  clang-format:
+  clang-tidy:
+  ropgadget:
+  ropper: { python: "3.13" } # its filebytes doesn't build on 3.14 and later
+  pwntools:
+  impacket:
+  frida-tools:
+  esptool:
+  mitmproxy:
+  sqlmap:
+  volatility3:
+  magic-wormhole:
+  gallery-dl:
+  llm:
+  pip-audit:
+  py: { libs: [numpy, pandas, scipy, matplotlib, pillow, requests, lxml, opencv-python, PyQt6, psycopg2-binary, cryptography] }
+github:
+  rg: BurntSushi/ripgrep
+  fd: sharkdp/fd
+  bat: sharkdp/bat
+  hyperfine: sharkdp/hyperfine
+  fzf: junegunn/fzf
+  lazygit: jesseduffield/lazygit
+  gh: cli/cli
+  delta: dandavison/delta
+  zoxide: ajeetdsouza/zoxide
+  eza: eza-community/eza
+  starship: starship/starship
+  nvim: neovim/neovim
+  hx: helix-editor/helix
+  zellij: zellij-org/zellij
+  jq: jqlang/jq
+  yq: mikefarah/yq
+  just: casey/just
+  watchexec: watchexec/watchexec
+  dust: bootandy/dust
+  btm: ClementTsang/bottom
+  procs: dalance/procs
+  tealdeer: tealdeer-rs/tealdeer
+  direnv: direnv/direnv
+  glow: charmbracelet/glow
+  gum: charmbracelet/gum
+  k9s: derailed/k9s
+  deno: denoland/deno
+  bun: oven-sh/bun
+  nu: nushell/nushell
+  yazi: sxyazi/yazi
+  atuin: atuinsh/atuin
+  jj: jj-vcs/jj
+  typst: typst/typst
+  rclone: rclone/rclone
+  hugo: gohugoio/hugo
+  shellcheck: koalaman/shellcheck
+  btop: aristocratos/btop
+  lua-language-server: LuaLS/lua-language-server
+  age: FiloSottile/age
+  sops: getsops/sops
+  cloudflared: cloudflare/cloudflared
+  caddy: caddyserver/caddy
+  duckdb: duckdb/duckdb
+appimage:
+  obsidian: obsidianmd/obsidian-releases
+go:
+  shfmt: mvdan.cc/sh/v3/cmd/shfmt
+  gopls: golang.org/x/tools/gopls
+  dlv: github.com/go-delve/delve/cmd/dlv

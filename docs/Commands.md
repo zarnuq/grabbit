@@ -44,7 +44,7 @@ grabbit help [COMMAND]
 
 `remove` takes `SOURCE:ID` (the section and the id `list` shows, like `npm:prettier` or `kali:nmap`), `SECTION:KEY`, the packages.yaml key alone (a pinned `nmap=7.95-1` also by its name), or `lib:NAME` for a library in the `libs` list. It deletes the entry with every line under it and keeps everything else as written. A package a [module](Modules.md) adds can't be removed this way: set `module: none`. Removing the last library of a `libs` list is refused; remove the whole entry.
 
-`doctor` reports actionable local problems and exits nonzero if any check fails. It does not fetch package metadata or repair files. `why COMMAND` traces the installed profile link, shows other installed providers, and reports the first executable found on your current `PATH`.
+`doctor` reports actionable local problems and exits nonzero if any check fails. That includes installed programs your system can no longer start (see [Missing libraries](Installation.md#missing-libraries)); a `warning` line, for a part of a package, doesn't change the exit status. It does not fetch package metadata or repair files. `why COMMAND` traces the installed profile link, shows other installed providers, and reports the first executable found on your current `PATH`.
 
 ## History and rollback
 
