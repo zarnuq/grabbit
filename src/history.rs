@@ -167,7 +167,7 @@ mod tests {
     use super::*;
 
     fn entry(v: &str) -> Lock {
-        Lock { version: v.into(), spec: None, artifact: None, url: None, hash: None, pins: None, dest: None, source: None }
+        Lock { version: v.into(), ..Default::default() }
     }
 
     #[test]

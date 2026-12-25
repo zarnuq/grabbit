@@ -1,7 +1,7 @@
 ```
 grabbit sync                  install what packages.yaml lists, at the locked versions; remove the rest
 grabbit sync --dry-run        preview sync using the manifest, lock, and local store
-grabbit update [PACKAGE]...   move to the newest upstream versions, then sync (an environment name rebuilds it; a source name like feed or github updates all its packages)
+grabbit update [PACKAGE]...   move to the newest upstream versions, then sync (an environment name rebuilds it; a source name like feed or github, or toolchains, updates all its packages)
 grabbit check [--notify]      list packages with a newer upstream version
 grabbit doctor                check local dependencies, links, staging paths, and environment setup
 grabbit why COMMAND           show which package or environment provides a command
@@ -40,7 +40,7 @@ grabbit help [COMMAND]
 
 `sync --dry-run` previews local installs, removals, link changes, and environment builds or switches without contacting sources or writing the store. A package that needs resolution shows its version as pending, and new exports are known once its artifact is available.
 
-`list` prints one table: Package, Version (locked, or the environment's current generation's; `missing` when not installed), Source (`SOURCE:ID`, or the environment and its generation) and Requested (`latest`, `held`, the hold's prefix, or an environment entry's [pin](Environments.md)). `list` and `info` read packages.yaml, the lock and the store; they fetch nothing. `info` takes the packages.yaml key, `SOURCE:ID`, or an environment package (`kali/nmap`, or `nmap` when one environment lists it).
+`list` prints one table: Package, Version (locked, or the environment's current generation's; `missing` when not installed), Source (`SOURCE:ID`, or the environment and its generation) and Requested (`latest`, `held`, the hold's prefix, an environment entry's [pin](Environments.md), or `automatic` for a [toolchain](Toolchains.md) grabbit fetched for its own installs). `list` and `info` read packages.yaml, the lock and the store; they fetch nothing. `info` takes the packages.yaml key, `SOURCE:ID`, or an environment package (`kali/nmap`, or `nmap` when one environment lists it).
 
 `remove` takes `SOURCE:ID` (the section and the id `list` shows, like `npm:prettier` or `kali:nmap`), `SECTION:KEY`, the packages.yaml key alone (a pinned `nmap=7.95-1` also by its name), or `lib:NAME` for a library in the `libs` list. It deletes the entry with every line under it and keeps everything else as written. A package a [module](Modules.md) adds can't be removed this way: set `module: none`. Removing the last library of a `libs` list is refused; remove the whole entry.
 
@@ -58,11 +58,11 @@ By default there is therefore nothing to roll back to: set `options: { keep: 2 }
 
 `grabbit x SOURCE:NAME [ARG]...` installs a package and runs its command with the arguments, without touching packages.yaml, the lock or the profile: `grabbit x github:sharkdp/fd --version`, `grabbit x npm:cowsay hello`. Everything after the package goes to the command (a leading `--` is dropped). It works for github, gitlab, codeberg, forgejo, appimage, npm, pypi, cargo, go and gem packages. The command is the one named after the repo or package (`fd`, `cowsay`, `goimports`), or the only one it has; `--cmd NAME` picks another (`grabbit x --cmd cowthink npm:cowsay hmm`).
 
-These installs live in `<store>/.x` with their own lock. A run resolves the newest version at most once a day; offline, it runs what an earlier run installed. `sync` deletes whatever no run has used for 30 days, and a version an older run used once the newer one has been in place for a day (a command started from it may still be running before then).
+These installs live in `<store>/.x` with their own lock. A run resolves the newest version at most once a day; offline, it runs what an earlier run installed. An npm, pypi or go package uses the [toolchains](Toolchains.md) your packages.yaml entries already have, or fetches its own. `sync` deletes whatever no run has used for 30 days, and a version an older run used once the newer one has been in place for a day (a command started from it may still be running before then).
 
 ## Listing versions
 
-`grabbit versions SPEC` lists upstream versions newest first, the same lists a [hold prefix](Configuration.md) picks from: a forge's releases (no drafts or pre-releases), or a registry's versions (no yanked ones). SPEC is SOURCE:NAME (`npm:prettier`, `github:sharkdp/fd`, `go:golang.org/x/tools/cmd/goimports`) or a packages.yaml key. The locked version is marked `(locked)`, and under a prefix hold the versions it takes are marked `(in hold)`. It shows the newest 20 and leaves out registry pre-releases (versions with letters); `--all` lists everything. Flathub and feeds publish only their current version.
+`grabbit versions SPEC` lists upstream versions newest first, the same lists a [hold prefix](Configuration.md) picks from: a forge's releases (no drafts or pre-releases), or a registry's versions (no yanked ones). SPEC is SOURCE:NAME (`npm:prettier`, `github:sharkdp/fd`, `go:golang.org/x/tools/cmd/goimports`) or a packages.yaml key; `toolchains:node` (`go`, `python`, `uv`) lists a [toolchain](Toolchains.md)'s. The locked version is marked `(locked)`, and under a prefix hold the versions it takes are marked `(in hold)`. It shows the newest 20 and leaves out registry pre-releases (versions with letters); `--all` lists everything. Flathub and feeds publish only their current version.
 
 ## Checking for updates on a timer
 

@@ -5,6 +5,14 @@
 #   name: { src: id, ... }        with overrides
 # Quote versions and anything that looks like a number or yes/no.
 
+# Optional: Node, Go, Python and uv versions you want as commands. npm, go and pypi entries
+# need none of this: grabbit fetches what they run on by itself.
+toolchains:
+  node: ["24", "20"]         # node, npm, npx = 24, plus node20, npm20, npx20
+  go: ["1.27", "1.21"]       # go = 1.27, plus go1.21
+  python: ["3.14", "3.12"]   # python3.14 and python3.12
+  uv:                        # uv and uvx, the newest
+
 github:
   ripgrep: BurntSushi/ripgrep
   fd: { src: sharkdp/fd, asset: x86_64-unknown-linux-musl.tar.gz }   # pick the asset by suffix
@@ -16,9 +24,10 @@ npm:
 
 pypi:
   ruff:
+  ropper: { python: "3.12" }       # just this tool uses Python 3.12
   qmlls:                           # link one file of a wheel
     src: pyside6-essentials
-    bin: { qmlls: lib/python3.14/site-packages/PySide6/qmlls }
+    bin: { qmlls: "lib/python*/site-packages/PySide6/qmlls" }
 
 cargo:
   tokei:

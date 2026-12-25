@@ -5,11 +5,12 @@ expression: "text.join(\"\\n\\n\")"
 $ grabbit list
 exit: 0
 --- stdout
-Package  Version  Source              Requested
-demo     1        github:owner/demo   1
-new      missing  github:owner/new    latest
-semver   missing  npm:semver          held
-jq       missing  alpine (not built)  latest
+Package   Version  Source              Requested
+demo      1        github:owner/demo   1
+new       missing  github:owner/new    latest
+semver    missing  npm:semver          held
+node@lts  missing  toolchains          automatic
+jq        missing  alpine (not built)  latest
 --- store
 bin/demo -> [ROOT]/data/grabbit/demo/1/demo
 demo/1/.grabbit-ok

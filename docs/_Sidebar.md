@@ -3,6 +3,7 @@
 - [Installation](Installation.md)
 - [Configuration](Configuration.md)
 - [Searching and Adding](Searching-and-Adding.md)
+- [Toolchains](Toolchains.md)
 - [Environments](Environments.md)
 - [Modules](Modules.md)
 - [AppImages](AppImages.md)

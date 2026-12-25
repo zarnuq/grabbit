@@ -1,6 +1,6 @@
 use super::{
     Hold, Lock, OK_MARK, Paths, Pkg, Res, bins, dest_key, dest_link_change, dest_target, env_pkg,
-    expand_dest, hold_matches, install_spec, is_dest_target, legacy_inputs_changed, read_dir,
+    expand_dest, hold_matches, install_spec, is_dest_target, legacy_inputs_changed, read_dir, tools,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -19,7 +19,7 @@ pub(super) fn packages(
     let mut commands = BTreeMap::new();
     let mut pending = BTreeSet::new();
     let mut ordered: Vec<_> = pkgs.iter().collect();
-    ordered.sort_by_key(|(name, pkg)| (pkg.kind().0, name.as_str()));
+    ordered.sort_by_key(|(name, pkg)| (tools::stage(pkg), pkg.kind().0, name.as_str()));
 
     // This is the profile's precedence: the first environment wins among environments,
     // and plain packages override them in source/name order.
@@ -47,8 +47,10 @@ pub(super) fn packages(
                     plan.push(format!("resolve {name} again because its install inputs changed (locked {})", entry.version));
                 } else if let Some(Hold::Prefix(p)) = &pkg.hold && !hold_matches(p, &entry.version) {
                     plan.push(format!("resolve {name} again: locked {} is outside hold \"{p}\"", entry.version));
-                } else if !dir.join(OK_MARK).exists() {
+                } else if !dir.join(OK_MARK).exists() || tools::broken(pkg, dir) {
                     plan.push(format!("install {name} at locked version {}", entry.version));
+                } else if tools::will_move(pkg, dir, lock) {
+                    plan.push(format!("install {name} {} again on {}", entry.version, pkg.runtime.as_deref().unwrap_or("the system's python")));
                 } else {
                     awaiting_artifact = false;
                     match bins(name, pkg, dir) {

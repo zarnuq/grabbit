@@ -12,6 +12,7 @@ Every command from both is linked into one profile, `~/.local/share/grabbit/bin`
 - [Installation](Installation.md)
 - [Configuration](Configuration.md): `packages.yaml` and every source
 - [Searching and Adding](Searching-and-Adding.md): `grabbit search`, the picker, `grabbit add`
+- [Toolchains](Toolchains.md): Node, Go, Python and uv, several versions side by side
 - [Environments](Environments.md): generations, rollback, menu entries, locale and fonts, raw mode
 - [Modules](Modules.md): built-in distro presets
 - [AppImages](AppImages.md)

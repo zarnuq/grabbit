@@ -1,6 +1,14 @@
-# Language toolchains' own registries, each package in its own prefix or venv.
+# Language toolchains, and tools from their registries, each package in its own prefix or venv.
 # Commands land in one profile dir (~/.local/share/grabbit/bin); nothing touches ~/.npm-global,
 # ~/.cargo/bin or ~/go/bin.
+
+# Versions you want as commands, side by side. The first gets the plain name. Leave this out if
+# you only want the tools below: grabbit fetches the Node, Go and uv they need by itself.
+toolchains:
+  node: ["24", "20"]                       # node, npm = 24; an older project: npm20 ci, npm20 test
+  go: ["1.27", "1.21"]                     # go = 1.27, plus go1.21 (gopls needs a go on PATH)
+  python: ["3.14", "3.12"]                 # python3.14 and python3.12
+  uv:                                      # `uv run` fetches the Python a project asks for
 
 npm:
   prettier:
@@ -10,6 +18,7 @@ pypi:
   ruff:
   httpie:
   pre-commit: { hold: "4" }                # newest 4.x only
+  ropper: { python: "3.12" }               # just this tool uses 3.12: it doesn't install on 3.14
   # one shared venv for scripts that import libraries; `python` on PATH is this venv's
   python: { libs: [requests, rich, pyyaml] }
 cargo:

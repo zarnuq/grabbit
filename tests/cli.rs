@@ -8,6 +8,7 @@ mod common;
 use common::Fixture;
 use std::fs::{self, File};
 use std::os::unix::fs::symlink;
+use std::process::Command;
 
 /// Snapshot several transcripts as one, so related cases read top to bottom.
 fn snap(name: &str, f: &Fixture, runs: &[&[&str]]) {
@@ -229,6 +230,345 @@ fn remove_edits_packages_yaml_and_syncs() {
         fs::read_to_string(f.path("config/grabbit/packages.yaml")).unwrap(),
         config.replace("  gone:\n    src: owner/gone\n    bin: [gone]\n", "")
     );
+}
+
+// ---------- toolchains ----------
+
+/// Serve nodejs.org from files: one release per version, whose `node` echoes its version and
+/// whose `npm` installs one command, a node script.
+fn fake_node_site(f: &Fixture, versions: &[&str]) {
+    let arch = if cfg!(target_arch = "aarch64") { "arm64" } else { "x64" };
+    let mut index = Vec::new();
+    for v in versions {
+        let top = format!("node-v{v}-linux-{arch}");
+        let dir = format!("build/{top}");
+        f.executable(&format!("{dir}/bin/node"), &format!("#!/bin/sh\necho node {v}: \"$@\"\n"));
+        f.executable(&format!("{dir}/bin/npm"), &concat!(
+            "#!/bin/sh\n",
+            "[ -e SITE/registry-down ] && exit 1\n",
+            "while [ $# -gt 0 ]; do case $1 in --prefix) dir=$2; shift 2 ;; -*) shift ;; *) spec=$1; shift ;; esac; done\n",
+            "mkdir -p \"$dir/bin\"\n",
+            "printf '#!/usr/bin/env -S node --quiet\\n' > \"$dir/bin/${spec%@*}\"\n",
+            "printf '#!/bin/sh\\nnode native\\n' > \"$dir/bin/plain\"\n",
+            "chmod +x \"$dir/bin/\"*\n",
+        ).replace("SITE", f.path("site").to_str().unwrap()));
+        f.executable(&format!("{dir}/bin/npx"), "#!/bin/sh\n");
+        f.write(&format!("{dir}/lib/node_modules/npm/package.json"), "{}");
+        let tar = f.path(&format!("site/{top}.tar.gz"));
+        fs::create_dir_all(tar.parent().unwrap()).unwrap();
+        assert!(Command::new("tar").arg("-czf").arg(&tar).arg("-C").arg(f.path("build")).arg(&top).status().unwrap().success());
+        let sum = Command::new("sha256sum").arg(&tar).output().unwrap().stdout;
+        let sum = String::from_utf8(sum).unwrap();
+        f.write(&format!("site/v{v}.sums"), &format!("{}  {top}.tar.gz\n", sum.split(' ').next().unwrap()));
+        let lts = if v.ends_with(".0.0") { "false" } else { "\"Name\"" };
+        index.push(format!("{{\"version\":\"v{v}\",\"lts\":{lts},\"files\":[\"linux-{arch}\"]}}"));
+    }
+    f.write("site/index.json", &format!("[{}]", index.join(",")));
+    f.write("site/latest", "{\"version\":\"1.0.0\"}");
+    let site = f.path("site").display().to_string();
+    f.executable("commands/curl", &format!(
+        "#!/bin/sh\nfor a; do case $a in https://*) url=$a ;; esac; done\nwhile [ $# -gt 1 ]; do [ \"$1\" = -o ] && out=$2; shift; done\n\
+         case $url in */SHASUMS256.txt) v=${{url%/*}}; file={site}/${{v##*/}}.sums ;; *) file={site}/${{url##*/}} ;; esac\n\
+         [ -f \"$file\" ] || exit 22\nif [ -n \"$out\" ]; then cp \"$file\" \"$out\"; else cat \"$file\"; fi\n"));
+}
+
+#[test]
+fn an_npm_entry_brings_its_own_node() {
+    let f = Fixture::new();
+    // yours, which grabbit's installs must not use
+    f.executable("commands/node", "#!/bin/sh\necho system node: \"$@\"\n");
+    f.executable("commands/npm", "#!/bin/sh\nexit 1\n");
+    fake_node_site(&f, &["24.1.0", "26.0.0"]);
+    f.manifest("npm:\n  demo:\n");
+    let ok = |args: &[&str]| {
+        let out = f.run(args);
+        assert!(out.status.success(), "{args:?}");
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    };
+    let out = |cmd: &str| {
+        let path = std::env::join_paths([f.path("commands")].into_iter().chain(std::env::split_paths(&std::env::var_os("PATH").unwrap()))).unwrap();
+        let o = Command::new(f.path(&format!("data/grabbit/bin/{cmd}"))).args(["a b", "c"]).env("PATH", path).output().unwrap();
+        String::from_utf8_lossy(&o.stdout).trim().to_string()
+    };
+    let lock = || fs::read_to_string(f.path("config/grabbit/grabbit.lock")).unwrap();
+    let links = || {
+        let mut l: Vec<_> = fs::read_dir(f.path("data/grabbit/bin")).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        l.sort();
+        l.join(" ")
+    };
+    ok(&["sync"]);
+    // 26.0.0 isn't a long-term release; node itself stays off PATH
+    assert!(lock().contains("[\"node@lts\"]\nversion = \"24.1.0\""), "{}", lock());
+    assert!(String::from_utf8_lossy(&f.run(&["info", "demo"]).stdout).contains("runs on:  node@lts-24\n"));
+    assert_eq!(links(), "demo plain");
+    let store = f.path("data/grabbit").display().to_string();
+    assert_eq!(out("demo"), format!("node 24.1.0: --quiet {store}/demo/1.0.0/bin/demo a b c"));
+    assert_eq!(out("plain"), "system node: native", "a node of yours comes first for what a command starts");
+    assert!(ok(&["sync"]).contains(":: npm (1) ✓ up to date"));
+
+    // a newer 24: the command follows without being installed again
+    fake_node_site(&f, &["24.1.0", "24.2.0", "26.0.0"]);
+    ok(&["update"]);
+    assert!(out("demo").starts_with("node 24.2.0: ") && !lock().contains("artifact"), "{}", lock());
+    assert!(!f.path("data/grabbit/node@lts/24.1.0").exists());
+
+    // the next long-term line: installed again, at the version it had
+    fake_node_site(&f, &["24.2.0", "26.1.0"]);
+    ok(&["update", "toolchains"]);
+    assert!(out("demo").starts_with("node 26.1.0: ") && lock().contains("artifact"), "{}", lock());
+    assert!(!f.path("data/grabbit/.tools/node@lts-24").is_symlink() && !f.path("data/grabbit/node@lts/24.2.0").exists());
+
+    // listed: the first is `node` and the one npm entries use, the rest carry their version
+    f.manifest("toolchains:\n  node: [\"24\", \"26\"]\nnpm:\n  demo:\n");
+    let plan = String::from_utf8_lossy(&f.run(&["sync", "--dry-run"]).stdout).into_owned();
+    assert!(plan.contains("install demo 1.0.0 again on node@24") && plan.contains("remove node@lts"), "{plan}");
+    ok(&["sync"]);
+    assert_eq!(links(), "demo node node26 npm npm26 npx npx26 plain");
+    assert_eq!((out("node"), out("node26")), ("node 24.2.0: a b c".into(), "node 26.1.0: a b c".into()));
+    assert!(out("demo").starts_with("node 24.2.0: "));
+    assert!(!f.path("data/grabbit/.tools/node@lts").is_symlink() && !f.path("data/grabbit/node@lts").exists());
+    // renamed with bin:, it still runs on grabbit's node
+    f.manifest("toolchains:\n  node: [\"24\", \"26\"]\nnpm:\n  demo: { bin: { dm: bin/demo } }\n");
+    ok(&["sync"]);
+    assert!(out("dm").starts_with("node 24.2.0: "));
+    f.manifest("toolchains:\n  node: [\"24\", \"26\"]\nnpm:\n  demo:\n");
+    ok(&["sync"]);
+    assert_eq!(fs::read_to_string(f.path("data/grabbit/.tools/node@24/lib/node_modules/npm/npmrc")).unwrap(), "prefix=${HOME}/.local\n");
+    assert!(String::from_utf8_lossy(&f.run(&["sync", "--dry-run"]).stdout).contains("Nothing to do"));
+
+    // the last npm entry takes a node nobody listed with it
+    f.manifest("npm:\n  demo:\n");
+    ok(&["sync"]);
+    ok(&["remove", "npm:demo"]);
+    assert_eq!(links(), "");
+    assert!(!lock().contains("node@"), "{}", lock());
+}
+
+fn stdout(f: &Fixture, cmd: &str) -> String {
+    String::from_utf8_lossy(&Command::new(f.path(&format!("data/grabbit/bin/{cmd}"))).output().unwrap().stdout).trim().to_string()
+}
+
+fn failure(f: &Fixture, args: &[&str]) -> String {
+    let out = f.run(args);
+    assert!(!out.status.success(), "{args:?}");
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+#[test]
+fn a_failed_toolchain_change_leaves_what_is_installed() {
+    let f = Fixture::new();
+    fake_node_site(&f, &["24.1.0"]);
+    f.manifest("npm:\n  demo:\n");
+    assert!(f.run(&["sync"]).status.success());
+    let works = |why: &str| assert!(stdout(&f, "demo").starts_with("node 24.1.0: "), "{why}");
+    // a download that doesn't match its checksum
+    fake_node_site(&f, &["24.1.0", "26.1.0"]);
+    let arch = if cfg!(target_arch = "aarch64") { "arm64" } else { "x64" };
+    let tar = f.path(&format!("site/node-v26.1.0-linux-{arch}.tar.gz"));
+    let good = fs::read(&tar).unwrap();
+    fs::write(&tar, "tampered").unwrap();
+    let err = failure(&f, &["update"]);
+    assert!(err.contains("checksum mismatch") && err.contains("failed: node@lts"), "{err}");
+    works("the new node didn't install");
+    // a listed version nobody has
+    f.manifest("toolchains:\n  node: \"28\"\nnpm:\n  demo:\n");
+    assert!(failure(&f, &["sync"]).contains("no node release for 28"));
+    works("the listed node doesn't exist");
+    f.manifest("npm:\n  demo:\n");
+    let index = fs::read_to_string(f.path("site/index.json")).unwrap();
+    fake_node_site(&f, &["24.1.0"]);
+    assert!(f.run(&["sync"]).status.success());
+    // the new node installs, the package on it doesn't
+    f.write("site/index.json", &index);
+    fs::write(&tar, good).unwrap();
+    f.write("site/registry-down", "");
+    assert!(failure(&f, &["update", "toolchains"]).contains("failed: demo"));
+    works("npm failed on the new node");
+    works("and after the prune");
+    assert!(String::from_utf8_lossy(&f.run(&["sync", "--dry-run"]).stdout).contains("install demo 1.0.0 again on node@lts"));
+    fs::remove_file(f.path("site/registry-down")).unwrap();
+    assert!(f.run(&["sync"]).status.success());
+    assert!(stdout(&f, "demo").starts_with("node 26.1.0: "));
+    assert!(!f.path("data/grabbit/node@lts/24.1.0").exists(), "nothing runs on it now");
+}
+
+#[test]
+fn an_install_kept_by_history_is_checked_for_its_node() {
+    let f = Fixture::new();
+    fake_node_site(&f, &["24.1.0"]);
+    f.manifest("options: { keep: 5 }\nnpm:\n  demo:\n");
+    assert!(f.run(&["sync"]).status.success());
+    fake_node_site(&f, &["26.1.0"]);
+    f.write("site/latest", "{\"version\":\"2.0.0\"}");
+    assert!(f.run(&["update"]).status.success());
+    assert!(f.run(&["rollback"]).status.success());
+    assert!(stdout(&f, "demo").starts_with("node 24.1.0: "));
+    // 2.0.0 is still on disk, installed on 26, while node is back at 24
+    assert!(f.run(&["update", "demo"]).status.success());
+    assert!(stdout(&f, "demo").starts_with("node 24.1.0: ") && stdout(&f, "demo").contains("/demo/"));
+    assert!(fs::read_to_string(f.path("config/grabbit/grabbit.lock")).unwrap().contains("version = \"2.0.0\""));
+}
+
+#[test]
+fn a_lock_from_another_cpu_gets_this_ones_node() {
+    let f = Fixture::new();
+    fake_node_site(&f, &["24.1.0", "24.2.0"]);
+    f.manifest("npm:\n  demo:\n");
+    let lock = "[\"node@lts\"]\nversion = \"24.1.0\"\nurl = \"https://nodejs.org/dist/v24.1.0/node-v24.1.0-linux-riscv64.tar.gz\"\nhash = \"sha256:00\"\n";
+    f.write("config/grabbit/grabbit.lock", lock);
+    assert!(f.run(&["sync"]).status.success());
+    assert!(stdout(&f, "demo").starts_with("node 24.1.0: "), "the locked version, not the newest");
+    assert!(!fs::read_to_string(f.path("config/grabbit/grabbit.lock")).unwrap().contains("riscv64"));
+}
+
+#[test]
+fn x_runs_offline_after_the_store_changes_node() {
+    let f = Fixture::new();
+    fake_node_site(&f, &["24.1.0"]);
+    f.manifest("npm:\n  demo:\n");
+    assert!(f.run(&["sync"]).status.success());
+    let x = || {
+        let out = f.run(&["x", "npm:tool"]);
+        (out.status.success(), String::from_utf8_lossy(&out.stdout).trim().to_string())
+    };
+    assert!(x().1.starts_with("node 24.1.0: "));
+    assert!(!f.path("data/grabbit/.x/node@lts").exists(), "it uses the store's");
+    fake_node_site(&f, &["26.1.0"]);
+    assert!(f.run(&["update"]).status.success());
+    let curl = fs::read_to_string(f.path("commands/curl")).unwrap();
+    f.executable("commands/curl", "#!/bin/sh\nexit 6\n");
+    f.write("site/registry-down", "");
+    let (ok, out) = x();
+    assert!(ok && out.starts_with("node 24.1.0: "), "offline: {out}");
+    // nor does removing the last npm entry strand it
+    f.manifest("{}\n");
+    assert!(f.run(&["sync"]).status.success());
+    let (ok, out) = x();
+    assert!(ok && out.starts_with("node 24.1.0: "), "offline, no node in the store: {out}");
+    // online again it gets a node of its own, and the store's goes
+    f.executable("commands/curl", &curl);
+    fs::remove_file(f.path("site/registry-down")).unwrap();
+    assert!(x().1.starts_with("node 26.1.0: "));
+    assert!(f.run(&["sync"]).status.success());
+    assert!(!f.path("data/grabbit/node@lts").exists() && x().0);
+}
+
+/// A uv that makes venvs and Pythons out of shell scripts and logs what it was asked.
+fn fake_uv(f: &Fixture) {
+    let arch = std::env::consts::ARCH;
+    let top = format!("uv-{arch}-unknown-linux-gnu");
+    let log = f.path("uv.log").display().to_string();
+    f.executable(&format!("build/{top}/uv"), &format!(r##"#!/bin/sh
+echo "$@" >> {log}
+[ -n "$UV_NO_CONFIG$UV_CONFIG_FILE" ] || exit 9
+for last; do :; done
+case "$1 $2" in
+"python list") v() {{ printf '{{"version":"%s","implementation":"cpython","variant":"default"}}' $1; }}; echo "[$(v 3.13.2),$(v 3.12.9),$(v 3.12.8)]" ;;
+"python install") d=$last; while [ $# -gt 0 ]; do [ "$1" = --install-dir ] && dir=$2; shift; done
+  h=$dir/cpython-$d-linux/bin; mkdir -p $h; printf '#!/bin/sh
+echo python %s
+' $d > $h/python3; chmod +x $h/python3 ;;
+"venv "*) while [ $# -gt 0 ]; do [ "$1" = --python ] && py=$2; shift; done; mkdir -p "$last/bin"; ln -s "$py" "$last/bin/python"; touch "$last/bin/pip" "$last/bin/pip3" ;;
+"pip install") [ -e {site}/pypi-down ] && exit 2
+  while [ $# -gt 0 ]; do [ "$1" = --python ] && py=$2; shift; done; b=${{py%/python}}; n=${{last%%==*}}; v=${{last##*==}}
+  printf '#!/bin/sh
+echo %s on $("%s")
+' "$last" "$py" > $b/$n; chmod +x $b/$n
+  i=$b/../lib/python3/site-packages/$n-$v.dist-info; mkdir -p $i; echo "../../../bin/$n,," > $i/RECORD ;;
+"pip compile") cat ;;
+esac
+"##, site = f.path("site").display()));
+    f.executable(&format!("build/{top}/uvx"), "#!/bin/sh
+");
+    let tar = f.path(&format!("site/{top}.tar.gz"));
+    assert!(Command::new("tar").arg("-czf").arg(&tar).arg("-C").arg(f.path("build")).arg(&top).status().unwrap().success());
+    let sum = String::from_utf8(Command::new("sha256sum").arg(&tar).output().unwrap().stdout).unwrap();
+    // https://api.github.com/repos/astral-sh/uv/releases/latest
+    f.write("site/uv-release", &format!(
+        "{{\"tag_name\":\"0.14.0\",\"assets\":[{{\"name\":\"{top}.tar.gz\",\"browser_download_url\":\"https://x.invalid/{top}.tar.gz\",\"digest\":\"sha256:{}\"}}]}}",
+        sum.split(' ').next().unwrap()));
+    let curl = fs::read_to_string(f.path("commands/curl")).unwrap();
+    f.executable("commands/curl", &curl.replace("case $url in", &format!("case $url in *astral-sh/uv/releases/latest) file={} ;;", f.path("site/uv-release").display())));
+}
+
+#[test]
+fn a_pypi_entry_changes_python_and_keeps_its_version() {
+    let f = Fixture::new();
+    fake_node_site(&f, &["24.1.0"]);
+    fake_uv(&f);
+    f.write("site/json", "{\"info\":{\"version\":\"1.0\"},\"releases\":{}}");
+    f.manifest("pypi:\n  tool:\n");
+    assert!(f.run(&["sync"]).status.success());
+    assert!(f.path("data/grabbit/tool/1.0/bin/tool").exists());
+    // 2.0 is out, but this is a sync: the same 1.0, on another python
+    f.write("site/json", "{\"info\":{\"version\":\"2.0\"},\"releases\":{}}");
+    f.manifest("pypi:\n  tool: { python: \"3.12\" }\n");
+    let plan = String::from_utf8_lossy(&f.run(&["sync", "--dry-run"]).stdout).into_owned();
+    assert!(plan.contains("install tool 1.0 again on python@3.12") && !plan.contains("resolve tool"), "{plan}");
+    assert!(f.run(&["sync"]).status.success());
+    assert_eq!(stdout(&f, "tool"), "tool==1.0 on python 3.12.9");
+    // PyPI is down for the next change: 3.12 stays, with the tool that runs on it
+    f.manifest("pypi:\n  tool: { python: \"3.13\" }\n");
+    f.write("site/pypi-down", "");
+    assert!(failure(&f, &["sync"]).contains("failed: tool"));
+    assert_eq!(stdout(&f, "tool"), "tool==1.0 on python 3.12.9");
+    fs::remove_file(f.path("site/pypi-down")).unwrap();
+    assert!(f.run(&["sync"]).status.success());
+    assert_eq!(stdout(&f, "tool"), "tool==1.0 on python 3.13.2");
+    assert!(!f.path("data/grabbit/python@3.12").exists());
+    // its python deleted by hand: doctor says so and sync mends it
+    fs::remove_dir_all(f.path("data/grabbit/python@3.13")).unwrap();
+    assert!(String::from_utf8_lossy(&f.run(&["doctor"]).stdout).contains("tool: locked artifact 1.0 is missing or incomplete"));
+    assert!(f.run(&["sync"]).status.success());
+    assert_eq!(stdout(&f, "tool"), "tool==1.0 on python 3.13.2");
+    // a libs list resolves again for another python, and python on PATH is its venv's
+    f.manifest("toolchains:\n  python: [\"3.12\"]\npypi:\n  libs: { libs: [tool==1.0], python: \"3.13\" }\n");
+    assert!(f.run(&["sync"]).status.success());
+    assert_eq!((stdout(&f, "python"), stdout(&f, "python3.12")), ("python 3.13.2".into(), "python 3.12.9".into()));
+    let compiles = || fs::read_to_string(f.path("uv.log")).unwrap().matches("pip compile").count();
+    assert_eq!(compiles(), 1);
+    f.manifest("toolchains:\n  python: [\"3.12\"]\npypi:\n  libs: { libs: [tool==1.0], python: \"3.12\" }\n");
+    assert!(f.run(&["sync"]).status.success());
+    assert_eq!((stdout(&f, "python"), compiles()), ("python 3.12.9".into(), 2));
+    assert!(String::from_utf8_lossy(&f.run(&["sync", "--dry-run"]).stdout).contains("Nothing to do"));
+}
+
+#[test]
+fn uv_without_a_checksum_is_refused() {
+    let f = Fixture::new();
+    fake_node_site(&f, &["24.1.0"]);
+    fake_uv(&f);
+    let release = fs::read_to_string(f.path("site/uv-release")).unwrap();
+    f.write("site/uv-release", &release.replace("\"digest\"", "\"other\""));
+    f.manifest("toolchains:\n  uv:\n");
+    assert!(failure(&f, &["sync"]).contains("uv 0.14.0 has no published checksum"));
+    assert!(!f.path("data/grabbit/bin/uv").exists());
+}
+
+#[test]
+fn toolchains_say_what_is_wrong() {
+    let f = Fixture::new();
+    let mut runs = Vec::new();
+    for y in [
+        "toolchains:\n  ruby: \"3.4\"\n",
+        "toolchains:\n  go: 1.20\n",
+        "toolchains:\n  python: \"3\"\n",
+        "pypi:\n  ropper: { python: 3.10 }\n",
+        "pypi:\n  ropper: { python: \"3\" }\n",
+        "npm:\n  x: { python: \"3.12\" }\n",
+        "npm:\n  node@24: y\n",
+        "toolchains:\n  packages: { jq: }\n",
+    ] {
+        f.manifest(y);
+        runs.push(format!("--- packages.yaml\n{y}{}", f.transcript(&["sync", "--dry-run"])));
+    }
+    f.manifest("toolchains:\n  node: [\"24\"]\npypi:\n  ropper: { python: \"3.12\" }\n");
+    for args in [&["list"][..], &["sync", "--dry-run"], &["add", "toolchains:node@22"], &["remove", "toolchains:node@24"], &["remove", "uv@latest"]] {
+        runs.push(f.transcript(args));
+    }
+    insta::with_settings!({ prepend_module_to_snapshot => false }, {
+        insta::assert_snapshot!("toolchains", runs.join("\n\n"));
+    });
 }
 
 // ---------- the read-only commands write nothing ----------

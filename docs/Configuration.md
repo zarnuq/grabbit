@@ -1,10 +1,14 @@
-`~/.config/grabbit/packages.yaml` is the whole configuration. Top-level sections say where things come from: `github`, `gitlab`, `codeberg`, `forgejo`, `appimage`, `flathub`, `npm`, `pypi`, `cargo`, `go`, `gem` and `feed` are sources. `options` holds grabbit-wide settings, and `defaults` holds settings every environment gets (see [Environments](Environments.md)). **Any other section is an [environment](Environments.md).**
+`~/.config/grabbit/packages.yaml` is the whole configuration. Top-level sections say where things come from: `github`, `gitlab`, `codeberg`, `forgejo`, `appimage`, `flathub`, `npm`, `pypi`, `cargo`, `go`, `gem` and `feed` are sources. `toolchains` puts Node, Go, Python and uv versions on `PATH` (see [Toolchains](Toolchains.md)), `options` holds grabbit-wide settings, and `defaults` holds settings every environment gets (see [Environments](Environments.md)). **Any other section is an [environment](Environments.md).**
 
 Whole example files for different uses (CLI tools, development, desktop apps, pentesting, verified downloads, several distros) are in [`examples/`](https://github.com/zarnuq/grabbit/tree/main/examples).
 
 An entry is `name: id`, `name:` alone when the id is the name, or `name: { src: id, ...options }`. Quote versions, and anything else YAML could read as a number or yes/no.
 
 ```yaml
+toolchains:                           # optional: only for ones you want as commands
+  node: ["24", "20"]                  # node = 24, plus node20
+  go: ["1.27", "1.21"]                # go = 1.27, plus go1.21
+  python: ["3.14", "3.12"]            # python3.14 and python3.12
 github:
   codex: openai/codex                 # name: owner/repo (release asset for this OS/arch)
   fd: { src: sharkdp/fd, asset: x86_64-unknown-linux-musl.tar.gz }
@@ -28,6 +32,7 @@ npm:
   gemini: "@google/gemini-cli"
 pypi:
   ruff:
+  ropper: { python: "3.12" }          # just this tool uses Python 3.12
   python: { libs: [impacket, pwntools, requests] }
 cargo:
   tokei:
@@ -53,10 +58,10 @@ kali:                                 # an environment; the kali module sets ima
 | `forgejo` | `host/owner/repo` | the latest release's asset from any Forgejo or Gitea host |
 | `appimage` | `owner/repo` | the latest release's `.AppImage`, unpacked, with a menu entry. See [AppImages](AppImages.md) |
 | `flathub` | an app id, `com.usebottles.bottles` | the app in flatpak's user installation. See [Flatpak](Flatpak.md) |
-| `npm` | package name | `npm install -g` into its own prefix |
-| `pypi` | package name | a venv per package; only the package's own scripts go on `PATH` |
+| `npm` | package name | `npm install -g` into its own prefix, with [grabbit's Node](Toolchains.md) |
+| `pypi` | package name | a venv per package, made by [grabbit's uv](Toolchains.md); only the package's own scripts go on `PATH` |
 | `cargo` | crate name | `cargo install --locked` into its own root |
-| `go` | a package path, `golang.org/x/tools/cmd/goimports` | `go install PATH@VERSION` into its own dir. The version is its module's, from `go list -m` through your `GOPROXY`/`GOPRIVATE`. The shared module cache is `.go` in the store |
+| `go` | a package path, `golang.org/x/tools/cmd/goimports` | `go install PATH@VERSION` into its own dir, with [grabbit's Go](Toolchains.md). The version is its module's, from `go list -m` through your `GOPROXY`/`GOPRIVATE`. The shared module cache is `.go` in the store |
 | `gem` | gem name | `gem install --install-dir` into its own dir; only the gem's own executables go on `PATH`, through shims that set `GEM_HOME` |
 | `feed` | an `https://` URL | whatever the feed points at (see below) |
 
@@ -73,6 +78,7 @@ How a release asset is picked: it must name Linux and no other OS or arch. The n
 | `hold` | all | `true` keeps the locked version; a quoted prefix like `"1.2"` takes the newest 1.2.x. See below |
 | `dest` | github, gitlab, codeberg, forgejo, feed | also link this path (`~` allowed) to the install, for things that aren't commands (a Steam compatibility tool, a theme). Without `bin`, nothing goes on `PATH` |
 | `libs` | pypi | libraries installed together into one shared venv, see below |
+| `python` | pypi | the Python version its venv uses, `"3.12"`; grabbit fetches it. See [Toolchains](Toolchains.md) |
 | `version`, `url`, `hash` | feed | JSON pointers into the feed, see below |
 | `verify` | github, gitlab, codeberg, forgejo, appimage, feed | also check the download's signature before unpacking it, see below |
 | `ref` | github, gitlab, codeberg, forgejo, with `build` | build this branch, tag or commit instead of the latest release, see below |
@@ -143,7 +149,7 @@ pypi:
   python: { libs: [impacket, pwntools, requests] }
 ```
 
-One venv holds every library in the list, resolved together by pip and pinned in the lock. `python`, `python3`, `pip` and the libraries' own scripts go on `PATH`, so `import pwn` just works. `grabbit add lib:NAME` appends to the list, and `lib:NAME@VERSION` pins it there (`NAME==1.2.3`). Editing the list re-resolves it on the next sync.
+One venv holds every library in the list, resolved together by uv and pinned in the lock. `python`, `python3`, `pip` and the libraries' own scripts go on `PATH`, so `import pwn` just works. `grabbit add lib:NAME` appends to the list, and `lib:NAME@VERSION` pins it there (`NAME==1.2.3`). Editing the list re-resolves it on the next sync. Add `python: "3.13"` to use another Python than your system's.
 
 ### Feeds
 

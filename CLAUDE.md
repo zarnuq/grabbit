@@ -70,7 +70,7 @@ install -m755 target/release/grabbit ~/.local/bin/grabbit   # clippy and test do
 
 - `src/main.rs`
   - `load_manifest`: the YAML sections. `SOURCES` (github, gitlab, codeberg, forgejo, appimage,
-    flathub, npm, pypi, cargo, go, gem, feed) are sources, ids checked by `source_id_ok`; any
+    flathub, npm, pypi, cargo, go, gem, feed) are sources, ids checked by `source_id_ok`; `toolchains` goes to `tools::listed`, any
     other section is an environment. A new source also goes in `env_pkg::RESERVED`.
   - Forges: `release` fetches a release from any of `FORGES` and normalises it to GitHub's
     shape (`tag_name`, `assets[].browser_download_url`, `tarball_url`), so `pick_asset`,
@@ -80,7 +80,8 @@ install -m755 target/release/grabbit ~/.local/bin/grabbit   # clippy and test do
     `picker_regressions_from_ubi` holds ubi's asset lists: a picker change runs against them.
   - go: `resolve` walks the package path up with `go list -m -json P@latest` (the user's
     GOPROXY/GOPRIVATE; only "no matching versions"/"not found" walks up); `install` runs
-    `go install PATH@V`; both through `go_cmd` (module cache `<store>/.go`, `-modcacherw`).
+    `go install PATH@V`; both through `go_cmd` (module cache `<store>/.go`, `-modcacherw`) with
+    grabbit's own Go (`src/tools.rs`).
     GitLab ids are gitlab.com only: a dotted first part is a legal group name, never a host. gem: `gem install --install-dir`,
     then sh shims (`GEM_HOME`) for the gemspec's own `executables` (`gem_executables`).
   - `hold` (`Hold::Keep` / `Hold::Prefix`): not in `install_spec`, so editing a hold never
@@ -118,11 +119,24 @@ install -m755 target/release/grabbit ~/.local/bin/grabbit   # clippy and test do
     (else the install dir), never over something grabbit didn't link; the lock records it so
     `commit_one` and the removal loop in `sync` unlink a moved or dropped dest. With `dest` and
     no `bin`, nothing goes on PATH.
-  - pypi `libs:` entries: one venv for a library list. `resolve_libs` has pip resolve the whole
-    list in a throwaway venv (`--dry-run --report`); the lock keeps every pin, and the version is
-    `<list hash>-<pins hash>`, so an edited list re-resolves on plain `sync`. Install is
-    `pip install --no-deps <pins>`. `python`/`python3` link to sh shims (a symlinked venv python
-    doesn't find its venv). Every pypi venv uses `/usr/bin/python3` (`PYTHON`), never PATH's.
+  - pypi `libs:` entries: one venv for a library list. `uv pip compile` resolves the whole
+    list; the lock keeps every pin, and the version is `<list hash>-<pins hash>`, so an edited
+    list re-resolves on plain `sync`. `same_resolution` compares pins by `py_norm` (locks from
+    pip have PyYAML, uv says pyyaml). Install is `uv pip install --no-deps <pins>`.
+    `python`/`python3` link to sh shims (a symlinked venv python doesn't find its venv). A pypi
+    venv uses its entry's `python:`, else `/usr/bin/python3` (`PYTHON`) by its versioned name,
+    asked from the interpreter because Gentoo's is the python-exec wrapper; never PATH's.
+- `src/tools.rs`: toolchains (node, go, python, uv). Each is an ordinary `Pkg`, key
+  `TOOL@WANT`, src `toolchains:TOOL@WANT`, so lock, history, list and why need no special case.
+  `listed` reads the `toolchains:` section; `fill_in` (end of `load_manifest`, and in `x`) sets
+  `Pkg.runtime` and adds the unlisted ones as `Names::Hidden` (no commands, left out of `check`).
+  `sync` runs in stages (`stage`: uv, the other toolchains, everything else), each prepared and
+  committed before the next. `commit_one` points `<store>/.tools/KEY` at the version; venvs and
+  npm shims name that link, so a patch release needs no rebuild. `Lock.built_on` (`node@lts 24`)
+  is what an install is tied to: another Node major, Python minor or key reinstalls it at the
+  same version. None = installed before this existed, or on the system's python: left alone.
+  npm commands are `shims/` scripts that exec grabbit's node (`node_flags` reads the shebang) and
+  append it to PATH. uv always runs in the store, so no project's uv.toml or pyproject applies.
 - `src/history.rs`: `record` (called in `sync` after the lock is saved, before `prune`) saves a
   changed lock as `<store>/.history/N.lock`, last `options: keep:` (default `KEEP`, 1); `kept_dirs` is what `prune` and the
   dry-run keep for those. `rollback` passes the merged generation to `sync` as `pins`, which
@@ -130,7 +144,9 @@ install -m755 target/release/grabbit ~/.local/bin/grabbit   # clippy and test do
 - `src/x.rs`: `grabbit x`, split off in `cli()` before argument parsing (args reach the command
   unparsed). Installs through `prepare_one` with a `Paths` whose store is `<store>/.x`, its own
   `x.lock` and `.lock` guard (not the store's write guard, so it runs during a sync); `x::prune`
-  runs at the end of `sync`. `versions`/`print_versions` (main.rs) share the per-source version
+  runs at the end of `sync`. Its toolchains are `.x/.tools/KEY` links, to the store's when it has
+  one, else to x's own copy (`provide`); `tools::find` falls back to them for `check`, `versions`
+  and `add` before a first sync, and looks before it takes the `.x` lock, which a run holds. `versions`/`print_versions` (main.rs) share the per-source version
   lists with hold-prefix resolution (`releases`, `npm_versions`, `go_module`, ...).
 - `src/list.rs`: `grabbit list` (one mise-style table: Package, Version, Source, Requested) and `info`, read-only like `why`.
 - `src/search.rs`: `grabbit search` and `add`. Every source returns `Hit`s; remotes (npm,

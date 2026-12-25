@@ -15,6 +15,10 @@ It installs two kinds of things:
   like a Nix profile. The listed packages' commands run sandboxed through bubblewrap, as if
   they were installed on the host.
 
+Node, Go, uv and Python for the npm, Go and PyPI packages come along by themselves; list the
+versions you want as commands under `toolchains:`, several side by side if you need an older one
+for a project.
+
 Every command from both, plus `grabbit-run`, is linked into one profile,
 `~/.local/share/grabbit/bin`. Put that one directory on your PATH. The profile is rebuilt and
 swapped in one rename after every sync or environment command. Environment commands link into
@@ -48,7 +52,14 @@ github:
   codex: openai/codex
 flathub:
   bottles: com.usebottles.bottles
+toolchains:                 # optional: only for ones you want as commands
+  node: ["24", "20"]        # node = 24, plus node20
+  go: ["1.27", "1.21"]      # go = 1.27, plus go1.21
+  python: ["3.14", "3.12"]  # python3.14 and python3.12
+npm:
+  prettier:                 # grabbit fetches Node for it
 pypi:
+  ropper: { python: "3.12" } # just this tool uses 3.12
   python: { libs: [requests, rich] }
 arch:                       # an environment, from the arch module
   packages:
@@ -80,6 +91,7 @@ The full docs are in [`docs/`](docs/README.md), also published as the
 - [Installation](docs/Installation.md)
 - [Configuration](docs/Configuration.md): `packages.yaml` and every source
 - [Searching and Adding](docs/Searching-and-Adding.md)
+- [Toolchains](docs/Toolchains.md): Node, Go, Python and uv, several versions side by side
 - [Environments](docs/Environments.md): generations, rollback, menu entries, locale and fonts, raw mode
 - [Modules](docs/Modules.md)
 - [AppImages](docs/AppImages.md) and [Flatpak](docs/Flatpak.md)
@@ -91,6 +103,7 @@ Edit `docs/`, not the wiki: a workflow copies `docs/` over the wiki on every pus
 
 ```
 src/main.rs       manifest, sources (github/appimage/flathub/npm/pypi/cargo/feed), sync, update, check, prune
+src/tools.rs      toolchains: the Node, Go, Python and uv grabbit fetches
 src/search.rs     search sources, ranking, grabbit add; src/tui.rs is the picker
 src/env_pkg.rs    environments: images, generations, apt/pacman/apk builds, bins, menu entries, gc
 runner/grabbit-run  the sandbox runner (bash + bwrap), embedded into grabbit at build time

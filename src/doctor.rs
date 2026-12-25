@@ -1,6 +1,6 @@
 //! Local diagnostics for the configured profile and its environments.
 
-use crate::{Lock, OK_MARK, PYTHON, Paths, Pkg, Res, env_pkg, read_dir};
+use crate::{Lock, OK_MARK, Paths, Pkg, Res, env_pkg, read_dir, tools};
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs::{self, File, Metadata};
@@ -132,14 +132,14 @@ pub(super) fn run(paths: &Paths, pkgs: &BTreeMap<String, Pkg>, envs: &[env_pkg::
     if fs::metadata(&paths.config).is_err_and(|error| error.kind() == ErrorKind::NotFound) {
         findings.issue(format!("manifest {} is missing", paths.config.display()), "create packages.yaml with the sources described in Configuration.md");
     }
-    let mut tools = BTreeSet::new();
+    let mut needed = BTreeSet::new();
     if !pkgs.is_empty() || !envs.is_empty() {
-        tools.insert("sha256sum");
+        needed.insert("sha256sum");
     }
     if !envs.is_empty() {
-        tools.extend(["bash", "curl", "tar", "unshare", "newuidmap", "newgidmap", "hardlink"]);
+        needed.extend(["bash", "curl", "tar", "unshare", "newuidmap", "newgidmap", "hardlink"]);
         if !available("/usr/bin/bwrap", &path) {
-            tools.insert("bwrap");
+            needed.insert("bwrap");
         }
         if envs.iter().any(|c| !c.has_subids()) {
             findings.issue("no usable subordinate UID/GID ranges", "assign ranges for your account in /etc/subuid and /etc/subgid");
@@ -153,22 +153,21 @@ pub(super) fn run(paths: &Paths, pkgs: &BTreeMap<String, Pkg>, envs: &[env_pkg::
         desktop(&path, x11, wayland.as_deref());
     }
     for (name, pkg) in pkgs {
-        tools.extend(match pkg.kind().0 {
-            "npm" => &["npm"][..],
-            "pypi" => &[PYTHON],
+        needed.extend(match pkg.kind().0 {
+            // npm, pypi and go run on toolchains grabbit fetched
+            tools::SECTION => &["curl", "tar"][..],
             "cargo" => &["cargo", "rustc"],
             "flathub" => &["flatpak"],
-            "go" => &["go"],
             "gem" => &["gem", "ruby"],
             "github" | "gitlab" | "codeberg" | "forgejo" | "feed" | "appimage" => &["curl"],
             _ => &[],
         });
         if pkg.build.is_some() {
-            tools.insert("tar");
+            needed.insert("tar");
         }
         if let Some(entry) = lock.get(name) {
             let artifact = paths.installed_dir(name, entry);
-            if store_idle && !artifact.join(OK_MARK).is_file() {
+            if store_idle && (!artifact.join(OK_MARK).is_file() || tools::broken(pkg, &artifact)) {
                 findings.issue(format!("{name}: locked artifact {} is missing or incomplete", entry.version), "run grabbit sync");
             } else if store_idle && let Ok(commands) = crate::bins(name, pkg, &artifact) {
                 expected_commands.extend(commands.into_iter()
@@ -186,19 +185,19 @@ pub(super) fn run(paths: &Paths, pkgs: &BTreeMap<String, Pkg>, envs: &[env_pkg::
             if let Some(url) = &entry.url {
                 let url = url.split(['?', '#']).next().unwrap_or(url);
                 if url.ends_with(".zip") {
-                    tools.insert("unzip");
+                    needed.insert("unzip");
                 } else if url.ends_with(".tar") || crate::ARCHIVES.iter().any(|suffix| url.ends_with(suffix)) {
-                    tools.insert("tar");
+                    needed.insert("tar");
                 }
             }
             if entry.hash.as_deref().is_some_and(|h| h.starts_with("sha512:")) {
-                tools.insert("sha512sum");
+                needed.insert("sha512sum");
             }
         }
     }
-    let total = tools.len();
+    let total = needed.len();
     let mut missing = 0;
-    for tool in tools {
+    for tool in needed {
         if !available(tool, &path) {
             missing += 1;
             findings.issue(format!("{tool} is unavailable"), format!("install the package providing {tool}"));

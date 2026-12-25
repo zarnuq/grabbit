@@ -1,0 +1,140 @@
+---
+source: tests/cli.rs
+expression: "runs.join(\"\\n\\n\")"
+---
+--- packages.yaml
+toolchains:
+  ruby: "3.4"
+$ grabbit sync --dry-run
+exit: 1
+--- stderr
+error: [ROOT]/config/grabbit/packages.yaml: toolchains.ruby: grabbit fetches node, go, python, uv; install others with your distro
+--- store
+bin/
+
+
+--- packages.yaml
+toolchains:
+  go: 1.20
+$ grabbit sync --dry-run
+exit: 1
+--- stderr
+error: [ROOT]/config/grabbit/packages.yaml: toolchains.go: put the version in quotes (YAML reads this one as the number 1.2)
+--- store
+bin/
+
+
+--- packages.yaml
+toolchains:
+  python: "3"
+$ grabbit sync --dry-run
+exit: 1
+--- stderr
+error: [ROOT]/config/grabbit/packages.yaml: toolchains.python: "3" is not a version (like "3.12", "3.12.4" or latest)
+--- store
+bin/
+
+
+--- packages.yaml
+pypi:
+  ropper: { python: 3.10 }
+$ grabbit sync --dry-run
+exit: 1
+--- stderr
+error: [ROOT]/config/grabbit/packages.yaml: pypi.ropper: put the python version in quotes (YAML reads this one as the number 3.1)
+--- store
+bin/
+
+
+--- packages.yaml
+pypi:
+  ropper: { python: "3" }
+$ grabbit sync --dry-run
+exit: 1
+--- stderr
+error: [ROOT]/config/grabbit/packages.yaml: pypi.ropper: python is a version like "3.12"
+--- store
+bin/
+
+
+--- packages.yaml
+npm:
+  x: { python: "3.12" }
+$ grabbit sync --dry-run
+exit: 1
+--- stderr
+error: [ROOT]/config/grabbit/packages.yaml: npm.x: python is only for pypi entries
+--- store
+bin/
+
+
+--- packages.yaml
+npm:
+  node@24: y
+$ grabbit sync --dry-run
+exit: 1
+--- stderr
+error: [ROOT]/config/grabbit/packages.yaml: npm.node@24: this name is taken by grabbit's own store layout
+--- store
+bin/
+
+
+--- packages.yaml
+toolchains:
+  packages: { jq: }
+$ grabbit sync --dry-run
+exit: 1
+--- stderr
+error: [ROOT]/config/grabbit/packages.yaml: toolchains.packages: grabbit fetches node, go, python, uv; install others with your distro
+--- store
+bin/
+
+
+$ grabbit list
+exit: 0
+--- stdout
+Package      Version  Source       Requested
+ropper       missing  pypi:ropper  latest
+node@24      missing  toolchains   24
+python@3.12  missing  toolchains   automatic
+uv@latest    missing  toolchains   automatic
+--- store
+bin/
+
+
+$ grabbit sync --dry-run
+exit: 0
+--- stdout
+resolve and install uv@latest (version determined during sync)
+resolve and install node@24 (version determined during sync)
+resolve and install python@3.12 (version determined during sync)
+resolve and install ropper (version determined during sync)
+--- store
+bin/
+
+
+$ grabbit add toolchains:node@22
+exit: 1
+--- stderr
+error: edit toolchains: in packages.yaml by hand, like toolchains: { node: ["24", "20"] }, then run grabbit sync
+--- store
+.lock
+bin/
+
+
+$ grabbit remove toolchains:node@24
+exit: 1
+--- stderr
+error: edit toolchains: in packages.yaml by hand, like toolchains: { node: ["24", "20"] }, then run grabbit sync
+--- store
+.lock
+bin/
+
+
+$ grabbit remove uv@latest
+exit: 1
+--- stderr
+error: grabbit fetched it for your npm, go or pypi entries; it goes when the last one does
+--- store
+.lock
+bin/

@@ -25,7 +25,7 @@ use crate::ui;
 
 /// Builtin source kinds; an environment can't take one of these names.
 pub const RESERVED: &[&str] = &[
-    "github", "gitlab", "codeberg", "forgejo", "appimage", "flathub", "npm", "pypi", "cargo", "go", "gem", "feed", "https", "http", "bin", "share", "defaults", "options",
+    "github", "gitlab", "codeberg", "forgejo", "appimage", "flathub", "npm", "pypi", "cargo", "go", "gem", "feed", "https", "http", "bin", "share", "defaults", "options", "toolchains",
 ];
 
 const RUNNER: &str = include_str!("../runner/grabbit-run");

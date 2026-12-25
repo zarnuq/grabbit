@@ -21,7 +21,7 @@ const fn cmd(name: &'static str, usage: &'static str, about: &'static str) -> Cm
 pub const TOP: &[Cmd] = &[
     Cmd { opts: &[("--dry-run", "Preview sync using local state without downloads or writes"), HELP], ..cmd("sync", "[OPTIONS]", "Install what packages.yaml lists at the locked versions and remove the rest") },
     Cmd {
-        args: &[("[PACKAGE]...", "Packages, environments or sources (feed, github, npm, ...) to update [default: all]; a package in an environment rebuilds that environment")],
+        args: &[("[PACKAGE]...", "Packages, environments or sources (feed, github, npm, toolchains, ...) to update [default: all]; a package in an environment rebuilds that environment")],
         ..cmd("update", "[PACKAGE]...", "Move packages to the newest upstream version, then sync")
     },
     Cmd { opts: &[("--notify", "Also send a desktop notification"), HELP], ..cmd("check", "[OPTIONS]", "List packages with a newer upstream version") },
@@ -47,7 +47,7 @@ pub const TOP: &[Cmd] = &[
         ..cmd("info", "<NAME>", "Show a package's source, hold, locked version, hash, store dir, commands and dest")
     },
     Cmd {
-        args: &[("<SOURCE:NAME|KEY>", "A source and id (npm:prettier, github:sharkdp/fd) or a packages.yaml key")],
+        args: &[("<SOURCE:NAME|KEY>", "A source and id (npm:prettier, github:sharkdp/fd), a toolchain (toolchains:node, go, python or uv) or a packages.yaml key")],
         opts: &[("--all", "List every version [default: the newest 20]"), HELP],
         ..cmd("versions", "[OPTIONS] <SOURCE:NAME|KEY>", "List a package's upstream versions, newest first")
     },

@@ -1,12 +1,18 @@
 //! `grabbit list` and `grabbit info`: what packages.yaml lists and what the lock and the
 //! store hold for it. Read-only, no write guard.
 
-use crate::{Hold, Lock, OK_MARK, Paths, Pkg, Res, env_pkg, read_dir, ui};
+use crate::{Hold, Lock, OK_MARK, Paths, Pkg, Res, env_pkg, read_dir, tools, ui};
 use std::collections::BTreeMap;
 use std::fs;
 
 /// What packages.yaml asks for: `latest`, or the hold (an environment entry's pin is in `list`).
 fn requested(p: &Pkg) -> String {
+    if let (tools::SECTION, key) = p.kind() {
+        return match p.names {
+            tools::Names::Hidden => "automatic".into(),
+            _ => key.split_once('@').map_or(key, |(_, want)| want).into(),
+        };
+    }
     match &p.hold {
         Some(Hold::Keep) => "held".into(),
         Some(Hold::Prefix(x)) => x.clone(),
@@ -28,7 +34,8 @@ pub(super) fn list(plain: &BTreeMap<String, Pkg>, envs: &[env_pkg::Ctx], env_pkg
             "feed" => id.strip_prefix("https://").and_then(|u| u.split('/').next()).unwrap_or(id),
             _ => id,
         };
-        rows.push((name.clone(), lock.get(name).map(|l| l.version.clone()), format!("{kind}:{id}"), requested(p)));
+        let source = if kind == tools::SECTION { kind.to_string() } else { format!("{kind}:{id}") };
+        rows.push((name.clone(), lock.get(name).map(|l| l.version.clone()), source, requested(p)));
     }
     for env in envs {
         let mine: Vec<&Pkg> = env_pkgs.values().filter(|p| p.kind().0 == env.name).collect();
@@ -93,6 +100,9 @@ pub(super) fn info(paths: &Paths, plain: &BTreeMap<String, Pkg>, envs: &[env_pkg
             println!("  pin:      {pin}");
         }
         let dir = paths.installed_dir(name, l);
+        if let Some(on) = tools::built_on(p, &dir) {
+            println!("  runs on:  {on}");
+        }
         let ok = dir.join(OK_MARK).exists();
         println!("  store:    {}{}", dir.display(), if ok { "" } else { " (missing or incomplete: grabbit sync reinstalls it)" });
         let mut cmds: Vec<String> = read_dir(&paths.bin)

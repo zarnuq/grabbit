@@ -18,6 +18,7 @@ mod history;
 mod list;
 mod preview;
 mod search;
+mod tools;
 mod tui;
 mod ui;
 mod why;
@@ -26,8 +27,8 @@ mod x;
 type Res<T> = Result<T, String>;
 
 const OK_MARK: &str = ".grabbit-ok";
-/// Every pypi venv is built on the system python, never whatever python3 is first on PATH
-/// (that may be grabbit's own libs venv, or a profile that gets garbage-collected).
+/// What a pypi venv is built on unless its entry sets `python:`; never whatever python3 is first
+/// on PATH (that may be grabbit's own libs venv).
 const PYTHON: &str = "/usr/bin/python3";
 
 /// A package is either a bare `src` string or a table with `src` plus overrides.
@@ -57,6 +58,9 @@ struct Pkg {
     testcmd: Option<String>,
     /// pypi: libraries installed together into this one venv, whose python goes on PATH
     libs: Option<Vec<String>>,
+    /// pypi: the Python version its venv is made with ("3.12"), which grabbit fetches
+    #[serde(default, deserialize_with = "python_spec")]
+    python: Option<String>,
     /// github/feed: also link this path (~ allowed) to the install, for things that aren't
     /// commands (a Steam compatibility tool, a theme). Without `bin` nothing goes on PATH.
     dest: Option<String>,
@@ -70,6 +74,15 @@ struct Pkg {
     /// forge entries with `build`: build this branch, tag or commit instead of the latest
     /// release; the lock pins the commit, `update` moves to the ref's newest
     r#ref: Option<String>,
+    /// the toolchain (a key, `node@24`) it installs and runs with; set by `tools::fill_in`
+    #[serde(skip)]
+    runtime: Option<String>,
+    /// pypi: the uv that installs it (a key, `uv@latest`)
+    #[serde(skip)]
+    uv: Option<String>,
+    /// a toolchain's commands on PATH
+    #[serde(skip)]
+    names: tools::Names,
 }
 
 /// The top-level `options:` section: grabbit-wide settings; the switches are off by default.
@@ -116,6 +129,16 @@ fn hold_spec<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Hold>, D::
         // `hold: 1.10` would be the float 1.1
         serde_norway::Value::Number(n) => Err(D::Error::custom(format!("quote the version: hold: \"{n}\""))),
         _ => Err(D::Error::custom("hold is true, or a version prefix like \"1.2\"")),
+    }
+}
+
+fn python_spec<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    use serde::de::Error;
+    match serde_norway::Value::deserialize(d)? {
+        serde_norway::Value::String(v) if tools::version_ok("python", &v) => Ok(Some(v)),
+        // `python: 3.10` would be the float 3.1
+        serde_norway::Value::Number(n) => Err(D::Error::custom(format!("put the python version in quotes (YAML reads this one as the number {n})"))),
+        _ => Err(D::Error::custom("python is a version like \"3.12\"")),
     }
 }
 
@@ -176,7 +199,7 @@ impl Pkg {
     }
 }
 
-#[derive(Serialize, Deserialize, Clone)]
+#[derive(Serialize, Deserialize, Clone, Default)]
 struct Lock {
     version: String,
     /// Hash of the install inputs in packages.yaml.
@@ -381,6 +404,9 @@ fn cli() -> Res<()> {
         };
         let (section, name) = spec.split_once(':').ok_or_else(|| help::usage_error(&format!("'{spec}' is not SOURCE:NAME"), "grabbit add <SOURCE:NAME>"))?;
         let is_env = envs.contains_key(section);
+        if section == tools::SECTION {
+            return Err(tools::by_hand(None));
+        }
         let (name, want) = search::split_version(name)?;
         if section == "lib" {
             return add_lib(&paths, name, want, &plain_pkgs_and_envs(&env_pkgs, &plain), guard);
@@ -548,7 +574,7 @@ fn cli() -> Res<()> {
                     (_, Some(p), _) => update_envs.push(p.kind().0),
                     (_, _, true) => update_envs.push(n.as_str()),
                     // a source (`feed`, `github:`): every package from it
-                    _ if SOURCES.contains(&n.trim_end_matches(':')) => {
+                    _ if n.trim_end_matches(':') == tools::SECTION || SOURCES.contains(&n.trim_end_matches(':')) => {
                         let src = n.trim_end_matches(':');
                         let from: Vec<&str> = plain.iter().filter(|(_, p)| p.kind().0 == src).map(|(k, _)| k.as_str()).collect();
                         if from.is_empty() {
@@ -812,6 +838,9 @@ fn remove(paths: &Paths, spec: &str, plain: &BTreeMap<String, Pkg>, env_pkgs: &B
         _ => return Err(format!("{spec} names several entries: {}; give SOURCE:NAME", hits.iter().map(|(n, _, _)| n.as_str()).collect::<Vec<_>>().join(", "))),
     };
     let section = pkg.kind().0;
+    if section == tools::SECTION {
+        return Err(tools::by_hand(Some(pkg)));
+    }
     let key = if is_env { name.split_once('/').map_or(name.as_str(), |(_, k)| k) } else { name.as_str() };
     let new = search::remove_from_yaml(&text, section, key, is_env).map_err(|e| {
         match is_env && env_pkg::MODULES.iter().any(|m| m.packages.contains(&key)) {
@@ -819,13 +848,15 @@ fn remove(paths: &Paths, spec: &str, plain: &BTreeMap<String, Pkg>, env_pkgs: &B
             false => e,
         }
     })?;
-    let count = plain.len() + env_pkgs.len();
+    // a toolchain nothing listed goes with the last entry that needs it
+    let listed = |p: &BTreeMap<String, Pkg>| p.values().filter(|p| p.kind().0 != tools::SECTION).count();
+    let count = listed(plain) + env_pkgs.len();
     let msg = format!("removed {name} from");
     let fail = format!("removing {name} didn't take in packages.yaml (does a module list it too?)");
     // without its pin, a module's package is back as the module lists it
     let unpinned = format!("{section}/{}", env_pkg::unpinned(key));
     let back = |p: &BTreeMap<String, Pkg>| usize::from(is_env && p.contains_key(&unpinned) && !env_pkgs.contains_key(&unpinned));
-    save_edit(paths, (&msg, &fail), &new, guard, |p| !p.contains_key(name) && p.len() + 1 == count + back(p))
+    save_edit(paths, (&msg, &fail), &new, guard, |p| !p.contains_key(name) && listed(p) + 1 == count + back(p))
 }
 
 fn help_or_version(args: &[String]) -> Option<i32> {
@@ -979,6 +1010,9 @@ fn load_manifest(path: &Path) -> Res<(BTreeMap<String, Pkg>, BTreeMap<String, en
     if let Some(o) = raw.remove("options").filter(|o| !o.is_null()) {
         serde_norway::from_value::<Options>(o).map_err(|e| file(format!("options: {e}")))?;
     }
+    if let Some(t) = raw.remove(tools::SECTION) {
+        pkgs = tools::listed(section_map(tools::SECTION, t)?).map_err(file)?;
+    }
     for (section, body) in raw {
         let mut entries = section_map(&section, body)?;
         if SOURCES.contains(&section.as_str()) {
@@ -996,6 +1030,9 @@ fn load_manifest(path: &Path) -> Res<(BTreeMap<String, Pkg>, BTreeMap<String, en
                 }
                 if p.libs.is_some() && section != "pypi" {
                     return Err(at("libs is only for pypi entries"));
+                }
+                if p.python.is_some() && section != "pypi" {
+                    return Err(at("python is only for pypi entries"));
                 }
                 let forge = FORGES.contains(&section.as_str());
                 if p.asset.is_some() && !forge && !["appimage", "feed"].contains(&section.as_str()) {
@@ -1054,7 +1091,7 @@ fn load_manifest(path: &Path) -> Res<(BTreeMap<String, Pkg>, BTreeMap<String, en
                     source_id_ok(&section, &id).map_err(|e| at(&e))?;
                     p.src = format!("{section}:{id}");
                 }
-                if name.starts_with('.') || name.contains('/') || ["bin", "bin.new", "bin.old", "share"].contains(&name.as_str()) {
+                if name.starts_with('.') || name.contains('/') || ["bin", "bin.new", "bin.old", "share"].contains(&name.as_str()) || tools::is_key(&name) {
                     return Err(at("this name is taken by grabbit's own store layout"));
                 }
                 if pkgs.insert(name.clone(), p).is_some() {
@@ -1104,13 +1141,14 @@ fn load_manifest(path: &Path) -> Res<(BTreeMap<String, Pkg>, BTreeMap<String, en
                 m @ Value::Mapping(_) => serde_norway::from_value::<Pkg>(m).map_err(|e| at(&e.to_string()))?,
                 _ => return Err(at(&format!("use `{pkg}:` or `{pkg}: {{ testcmd: ..., bin: [...] }}`"))),
             };
-            if !p.src.is_empty() || p.libs.is_some() || p.dest.is_some() || p.asset.is_some() || p.version.is_some() || p.url.is_some() || p.hash.is_some() || p.build.is_some() || p.hold.is_some() || p.verify.is_some() || p.r#ref.is_some() {
+            if !p.src.is_empty() || p.libs.is_some() || p.python.is_some() || p.dest.is_some() || p.asset.is_some() || p.version.is_some() || p.url.is_some() || p.hash.is_some() || p.build.is_some() || p.hold.is_some() || p.verify.is_some() || p.r#ref.is_some() {
                 return Err(at("an environment package takes bin and testcmd only"));
             }
             pkgs.insert(format!("{section}/{pkg}"), Pkg { src: format!("{section}:{pkg}"), ..p });
         }
         envs.insert(section, env);
     }
+    tools::fill_in(&mut pkgs);
     Ok((pkgs, envs))
 }
 
@@ -1145,13 +1183,22 @@ fn sync(paths: &Paths, pkgs: &BTreeMap<String, Pkg>, lock: &mut BTreeMap<String,
     }
     let reported: Vec<&str> = gone.values().flatten().map(String::as_str).collect();
     let width = pkgs.keys().map(|n| n.chars().count()).max().unwrap_or(0);
-    // Resolve, download and unpack in parallel (each into its own store dir); link and write
-    // the lock one package at a time, in order, below.
-    let order: Vec<(&String, &Pkg)> = groups.values().flatten().copied().collect();
-    let mut prepared = prepare_all(paths, &order, pins.unwrap_or(lock), refresh);
-    for (kind, group) in groups {
+    // toolchains first, uv before the rest: what follows installs with them
+    let mut groups: Vec<_> = groups.into_iter().collect();
+    groups.sort_by_key(|(kind, _)| *kind != tools::SECTION);
+    let mut order: Vec<(&String, &Pkg)> = groups.iter().flat_map(|(_, g)| g).copied().collect();
+    order.sort_by_key(|(_, p)| tools::stage(p));
+    let mut prepared = BTreeMap::new();
+    let mut stages = order.chunk_by(|a, b| tools::stage(a.1) == tools::stage(b.1));
+    for (kind, mut group) in groups {
         let mut out = ui::Group::new(kind, format!("({})", group.len()), width);
+        group.sort_by_key(|(_, p)| tools::stage(p));
         for (name, pkg) in group {
+            // Resolve, download and unpack a stage in parallel (each package into its own store
+            // dir); link and write the lock one package at a time, in order.
+            if !prepared.contains_key(name.as_str()) && let Some(stage) = stages.next() {
+                prepared.extend(prepare_all(paths, stage, pins.unwrap_or(lock), refresh));
+            }
             let prep = prepared.remove(name.as_str()).unwrap_or_else(|| Err("not prepared".into()));
             match prep.and_then(|prep| commit_one(paths, name, pkg, prep, lock, &mut out)) {
                 Ok(bins) => {
@@ -1196,8 +1243,10 @@ fn sync(paths: &Paths, pkgs: &BTreeMap<String, Pkg>, lock: &mut BTreeMap<String,
     for (dest, dir) in removed {
         unlink_dest(&dest, &dir);
     }
-    prune(paths, pkgs, lock, &linked, envs, &reported);
+    // x first: the links it drops are what keeps some of the store's toolchains
     x::prune(paths);
+    tools::prune(paths, pkgs, lock);
+    prune(paths, pkgs, lock, &linked, envs, &reported);
     if let Err(e) = read_options(&paths.config).and_then(|o| refresh_share(paths, pkgs, lock, &o)) {
         eprintln!("{} completions and man pages not updated: {e}", ui::yellow("warning:"));
     }
@@ -1256,26 +1305,35 @@ fn prepare_one(paths: &Paths, name: &str, pkg: &Pkg, old: Option<&Lock>, refresh
     let held = refresh && pkg.hold == Some(Hold::Keep) && old.is_some();
     let refresh = refresh && !held;
     let outside_hold = |o: &Lock| matches!(&pkg.hold, Some(Hold::Prefix(p)) if !hold_matches(p, &o.version));
+    // a libs list's pins are for one Python: another one resolves them again
+    let other_python = |o: &Lock| pkg.libs.is_some() && tools::moved(&paths.store, pkg, &paths.installed_dir(name, o));
     let mut want = match old {
-        Some(o) if !refresh && !spec_changed && !outside_hold(o) && !legacy_inputs_changed(pkg, o)? => o.clone(),
+        Some(o) if !refresh && !spec_changed && !outside_hold(o) && !legacy_inputs_changed(pkg, o)? && !other_python(o) => o.clone(),
         _ => match (resolve(pkg)?, old) {
-            (new, Some(o)) if !spec_changed && new.version == o.version && new.url == o.url => o.clone(),
+            (new, Some(o)) if !spec_changed && same_resolution(o, &new) => o.clone(),
             (new, _) => new,
         },
     };
+    if !paths.installed_dir(name, &want).join(OK_MARK).exists() && let Some(here) = tools::for_here(pkg, &want)? {
+        want = here;
+    }
     let v = &want.version;
     if !valid_version(v) {
         return Err(format!("refusing odd version {v:?}"));
     }
     let same_path = old.is_some_and(|o| paths.dir(name, &o.version) == paths.dir(name, v));
-    let replacement = same_path && old.is_some_and(|o| spec_changed || o.url != want.url || o.version != *v);
+    let changed = same_path && old.is_some_and(|o| spec_changed || o.url != want.url || o.version != *v);
+    // what is there (the locked version, or one history kept) runs on another toolchain
+    let moved = tools::moved(&paths.store, pkg, &paths.installed_dir(name, &want));
+    let replacement = changed || moved;
     if replacement {
-        let identity = serde_json::to_string(&(&spec, v, &want.url)).map_err(|e| e.to_string())?;
+        let on = tools::runs_on(&paths.store, pkg);
+        let identity = serde_json::to_string(&(&spec, v, &want.url, on)).map_err(|e| e.to_string())?;
         want.artifact = Some(format!(".artifact-{}", sha256(&identity)?));
     }
     want.spec = Some(spec);
     let dir = paths.installed_dir(name, &want);
-    if !dir.join(OK_MARK).exists() || replacement {
+    if changed || !tools::ready(&paths.store, pkg, &dir) {
         // what a build's header line says: which package, and why it is being built
         let why = match old {
             Some(o) if o.version != *v => format!("{} → {v}", o.version),
@@ -1285,6 +1343,16 @@ fn prepare_one(paths: &Paths, name: &str, pkg: &Pkg, old: Option<&Lock>, refresh
         install(pkg, &mut want, &dir, &format!("{name} {why}"))?;
     }
     Ok(Prepared { want, dir, replacement, held })
+}
+
+/// Upstream has nothing newer than `old`. A libs entry compares its pins by name and version:
+/// pip and uv spell some names differently (PyYAML, pyyaml).
+fn same_resolution(old: &Lock, new: &Lock) -> bool {
+    let list = |l: &Lock| l.version.split('-').next().map(String::from);
+    let pins = |l: &Lock| -> Option<std::collections::BTreeSet<String>> {
+        Some(l.pins.as_ref()?.iter().map(|p| p.split_once("==").map_or(p.clone(), |(n, v)| format!("{}=={v}", search::py_norm(n)))).collect())
+    };
+    (new.version == old.version && new.url == old.url) || (new.pins.is_some() && list(old) == list(new) && pins(old) == pins(new))
 }
 
 /// Link one prepared package and lock it; return the command names it links.
@@ -1310,6 +1378,12 @@ fn commit_one(paths: &Paths, name: &str, pkg: &Pkg, prep: Prepared, lock: &mut B
         link_dest(d, &dir, previous_dir.as_deref(), &mut links)?;
     }
     link(paths, &bins, &mut links)?;
+    if let (tools::SECTION, key) = pkg.kind() {
+        for at in tools::links(&paths.store, key, v) {
+            fs::create_dir_all(at.parent().unwrap_or(&paths.store)).map_err(|e| e.to_string())?;
+            links.set(at.clone(), &dir, fs::read_link(&at).ok())?;
+        }
+    }
     let mut flatpak = match pkg.kind() {
         ("flathub", id) => Some(FlatpakChange::pin(id, want.hash.as_deref().ok_or("lock entry has no commit")?)?),
         _ => None,
@@ -1486,11 +1560,12 @@ fn check(pkgs: &BTreeMap<String, Pkg>, lock: &BTreeMap<String, Lock>, notify: bo
     let env_count = env_news.len();
     let mut updates = env_news;
     let width = pkgs.keys().map(|n| n.chars().count()).max().unwrap_or(0);
-    for (name, pkg) in pkgs {
+    // grabbit's own toolchains move with `update`; only the ones you list are news
+    for (name, pkg) in pkgs.iter().filter(|(_, p)| p.kind().0 != tools::SECTION || p.names != tools::Names::Hidden) {
         match resolve(pkg) {
             Ok(new) => {
                 let cur = lock.get(name).map_or("not installed", |l| l.version.as_str());
-                if cur == new.version {
+                if lock.get(name).is_some_and(|l| l.version == new.version || same_resolution(l, &new)) {
                     continue;
                 }
                 // shown, but not an update: grabbit update leaves it alone
@@ -1521,11 +1596,11 @@ fn check(pkgs: &BTreeMap<String, Pkg>, lock: &BTreeMap<String, Lock>, notify: bo
 
 /// Ask upstream for its newest version.
 fn resolve(p: &Pkg) -> Res<Lock> {
-    let lock = |version, url, hash| Ok(Lock { version, spec: None, artifact: None, url, hash, pins: None, dest: None, source: None });
+    let lock = |version, url, hash| Ok(Lock { version, url, hash, ..Default::default() });
     if let (Some(libs), Some(h)) = (&p.libs, libs_hash(p)?) {
-        let pins = resolve_libs(libs)?;
+        let pins = tools::resolve_libs(p, libs)?;
         let version = format!("{h}-{}", &sha256(&pins.join("\n"))?[..8]);
-        return Ok(Lock { version, spec: None, artifact: None, url: None, hash: None, pins: Some(pins), dest: None, source: None });
+        return Ok(Lock { version, pins: Some(pins), ..Default::default() });
     }
     let prefix = match &p.hold {
         Some(Hold::Prefix(x)) => Some(x.as_str()),
@@ -1536,6 +1611,7 @@ fn resolve(p: &Pkg) -> Res<Lock> {
         newest_held(x, versions.iter().map(String::as_str)).map(String::from).ok_or(format!("no {what} version matches hold \"{x}\""))
     };
     match p.kind() {
+        (tools::SECTION, key) => tools::resolve(key),
         // appimage: a GitHub release's AppImage
         (kind, repo) if FORGES.contains(&kind) && p.r#ref.is_some() => {
             let r = p.r#ref.as_deref().unwrap_or_default();
@@ -1691,8 +1767,8 @@ fn gem_versions(name: &str) -> Res<Vec<String>> {
 /// `go list -m -json ARGS` with grabbit's module cache; None when the go tool says there is no
 /// such module (so the caller can try the parent path), an error for anything else (network).
 fn go_query(args: &[&str]) -> Res<Option<Value>> {
-    let gocache = Paths::new()?.store.join(".go");
-    let out = go_cmd(&gocache)?.args(["list", "-m", "-json"]).args(args).stdin(Stdio::null()).output().map_err(|e| format!("go: {e}"))?;
+    let paths = Paths::new()?;
+    let out = go_cmd(&tools::go_for_queries(&paths)?, &paths.store.join(".go"))?.args(["list", "-m", "-json"]).args(args).stdin(Stdio::null()).output().map_err(|e| format!("go: {e}"))?;
     let err = String::from_utf8_lossy(&out.stderr);
     match out.status.success() && err.trim().is_empty() {
         true => serde_json::from_slice(&out.stdout).map(Some).map_err(|e| format!("go list: {e}")),
@@ -1734,6 +1810,7 @@ fn versions(p: &Pkg) -> Res<Vec<String>> {
         ("cargo", name) => cargo_versions(&json(&format!("https://crates.io/api/v1/crates/{name}"))?),
         ("go", path) => go_versions(go_module(path)?.0)?,
         ("gem", name) => gem_versions(name)?,
+        (tools::SECTION, key) => tools::versions(key)?,
         ("flathub", _) => return Err("Flathub keeps only the current build; see `flatpak remote-info --log --user flathub ID`".into()),
         ("feed", _) => return Err("a feed names only its current version".into()),
         (kind, _) => return Err(format!("{kind} has no version list")),
@@ -1755,8 +1832,8 @@ fn print_versions(spec: &str, plain: &BTreeMap<String, Pkg>, envs: &BTreeMap<Str
             if envs.contains_key(section) {
                 return Err(format!("environment packages come from the distro's repos; try grabbit env {section} plan {id}"));
             }
-            if !SOURCES.contains(&section) {
-                return Err(format!("unknown source '{section}' [possible values: {}]", SOURCES.join(", ")));
+            if !SOURCES.contains(&section) && section != tools::SECTION {
+                return Err(format!("unknown source '{section}' [possible values: {}, {}]", SOURCES.join(", "), tools::SECTION));
             }
             let src = match section {
                 "feed" => id.to_string(),
@@ -1970,10 +2047,11 @@ fn releases(kind: &str, id: &str) -> Res<(Vec<Value>, &'static str)> {
 
 /// `go` with grabbit's module cache (`<store>/.go`, shared by every go package; prune skips
 /// dot-entries), run outside any module. -modcacherw: deletable like any directory.
-fn go_cmd(cache: &Path) -> Res<Command> {
+fn go_cmd(go: &Path, cache: &Path) -> Res<Command> {
     fs::create_dir_all(cache).map_err(|e| format!("{}: {e}", cache.display()))?;
-    let mut c = Command::new("go");
-    c.env("GOPATH", cache).env("GOMODCACHE", cache.join("mod")).env("GOFLAGS", "-modcacherw").env("GO111MODULE", "on").current_dir(cache);
+    let mut c = Command::new(go);
+    // your GOROOT names another Go
+    c.env_remove("GOROOT").env("GOPATH", cache).env("GOMODCACHE", cache.join("mod")).env("GOFLAGS", "-modcacherw").env("GO111MODULE", "on").current_dir(cache);
     Ok(c)
 }
 
@@ -1988,30 +2066,6 @@ fn libs_hash(p: &Pkg) -> Res<Option<String>> {
 fn sha256(s: &str) -> Res<String> {
     let out = run_with_input(&mut Command::new("sha256sum"), Some(s))?;
     Ok(out.split_whitespace().next().unwrap_or_default().to_string())
-}
-
-/// Let pip resolve the whole list together (a dry run in a throwaway venv); return name==version for each.
-fn resolve_libs(libs: &[String]) -> Res<Vec<String>> {
-    // one per call: sync resolves several libs entries at once
-    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp = env::temp_dir().join(format!("grabbit-resolve-{}-{n}", std::process::id()));
-    let _ = fs::remove_dir_all(&tmp);
-    let result = (|| {
-        run(Command::new(PYTHON).args(["-m", "venv", "--without-scm-ignore-files"]).arg(&tmp))?;
-        let args = ["install", "-q", "--disable-pip-version-check", "--dry-run", "--ignore-installed", "--report", "-"];
-        let report: Value = serde_json::from_str(&run(Command::new(tmp.join("bin/pip")).args(args).args(libs))?)
-            .map_err(|e| format!("pip report: {e}"))?;
-        let mut pins = Vec::new();
-        for i in report["install"].as_array().ok_or("pip report has no install list")? {
-            let m = &i["metadata"];
-            pins.push(format!("{}=={}", text(&m["name"], "pip name")?, text(&m["version"], "pip version")?));
-        }
-        pins.sort_by_key(|p| p.to_lowercase());
-        Ok(pins)
-    })();
-    let _ = fs::remove_dir_all(&tmp);
-    result
 }
 
 // Release-asset guessing. Tokens are what's left of a name after splitting on - _ .
@@ -2041,8 +2095,11 @@ fn pick_asset<'a>(assets: &'a [Value], repo: &str) -> Option<&'a Value> {
         "aarch64" => ARCHES[1],
         _ => &[],
     };
-    let musl_system = fs::read_dir("/lib").into_iter().flatten().flatten().any(|e| e.file_name().to_string_lossy().starts_with("ld-musl-"));
-    pick_asset_for(assets, repo, mine, musl_system)
+    pick_asset_for(assets, repo, mine, musl_system())
+}
+
+fn musl_system() -> bool {
+    read_dir(Path::new("/lib")).iter().any(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("ld-musl-")))
 }
 
 /// x86-64 microarchitecture level (`amd64-v3`, `x64_v3`, `amd64v3`): 2..=4, else 0 (plain build).
@@ -2127,7 +2184,10 @@ fn pick_appimage(assets: &[Value]) -> Option<&Value> {
 /// npm/pypi/cargo expose their bin/ dir, and archives link the executable named after the package.
 fn bins(name: &str, p: &Pkg, dir: &Path) -> Res<Vec<(String, PathBuf)>> {
     if let Some(b) = &p.bin {
-        return Ok(b.iter().map(|(cmd, rel)| (cmd.clone(), glob_path(dir, rel))).collect());
+        // an npm package's own command, renamed: through its launcher (see tools::npm_shims)
+        let launcher = |f: &PathBuf| (p.kind().0 == "npm").then(|| f.strip_prefix(dir.join("bin")).ok()).flatten().map(|n| dir.join("shims").join(n)).filter(|s| s.exists());
+        let file = |rel: &str| Some(glob_path(dir, rel)).map(|f| launcher(&f).unwrap_or(f)).unwrap_or_default();
+        return Ok(b.iter().map(|(cmd, rel)| (cmd.clone(), file(rel))).collect());
     }
     if p.dest.is_some() {
         return Ok(vec![]); // installed for its dest, not for commands
@@ -2138,6 +2198,9 @@ fn bins(name: &str, p: &Pkg, dir: &Path) -> Res<Vec<(String, PathBuf)>> {
         }
     }
     let (kind, pkg) = p.kind();
+    if kind == tools::SECTION {
+        return Ok(tools::bins(p, dir));
+    }
     if let Some(libs) = &p.libs {
         // the interpreter (through shims: a symlinked venv python doesn't find its venv), pip, and the libs' own scripts
         let mut out: Vec<_> = ["python", "python3"].iter().map(|c| (c.to_string(), dir.join("shims").join(c))).collect();
@@ -2157,7 +2220,9 @@ fn bins(name: &str, p: &Pkg, dir: &Path) -> Res<Vec<(String, PathBuf)>> {
     if matches!(kind, "npm" | "pypi" | "cargo" | "go") {
         // a venv's bin/ also holds every dependency's scripts; keep only the package's own
         let own = (kind == "pypi").then(|| pypi_scripts(pkg, dir));
-        let found: Vec<_> = read_dir(&dir.join("bin"))
+        // npm's launchers; an install from before grabbit fetched Node has none
+        let from = Some(dir.join("shims")).filter(|d| kind == "npm" && d.is_dir()).unwrap_or(dir.join("bin"));
+        let found: Vec<_> = read_dir(&from)
             .into_iter()
             .filter_map(|f| Some((f.file_name()?.to_str()?.to_string(), f)))
             .filter(|(cmd, _)| own.as_ref().is_none_or(|own| own.contains(cmd)))
@@ -2244,21 +2309,16 @@ fn install(p: &Pkg, lock: &mut Lock, dir: &Path, label: &str) -> Res<()> {
     }
     fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let v = lock.version.clone();
+    let store = dir.parent().and_then(Path::parent).ok_or("store dir has no parent")?;
     match p.kind() {
+        (tools::SECTION, key) if key.starts_with("python@") => tools::install_python(store, p, &v, dir)?,
         ("npm", name) => {
             let args = ["install", "-g", "--no-fund", "--no-audit", "--loglevel=error", "--prefix"];
-            run(Command::new("npm").args(args).arg(dir).arg(format!("{name}@{v}")))?;
+            run(tools::npm_for(store, p)?.args(args).arg(dir).arg(format!("{name}@{v}")))?;
+            tools::npm_shims(store, p, dir)?;
         }
         ("pypi", name) => {
-            // zq: the venv pins today's system python; after a python slot change, delete the store dir and re-sync.
-            run(Command::new(PYTHON).args(["-m", "venv"]).arg(dir))?;
-            let pip = dir.join("bin/pip");
-            let quiet = ["install", "-q", "--disable-pip-version-check"];
-            match &lock.pins {
-                // exactly the resolved set, nothing re-resolved at install time
-                Some(pins) => run(Command::new(pip).args(quiet).arg("--no-deps").args(pins))?,
-                None => run(Command::new(pip).args(quiet).arg(format!("{name}=={v}")))?,
-            };
+            tools::install_venv(store, p, lock.pins.as_deref(), &format!("{name}=={v}"), dir)?;
             if p.libs.is_some() {
                 let shims = dir.join("shims");
                 fs::create_dir_all(&shims).map_err(|e| e.to_string())?;
@@ -2281,8 +2341,7 @@ fn install(p: &Pkg, lock: &mut Lock, dir: &Path, label: &str) -> Res<()> {
             build_logged(c, label, &format!("cargo install {name}"), &build_log(dir)?)?;
         }
         ("go", path) => {
-            let cache = dir.parent().and_then(Path::parent).ok_or("store dir has no parent")?.join(".go");
-            run(go_cmd(&cache)?.args(["install", &format!("{path}@{v}")]).env("GOBIN", dir.join("bin")))?;
+            run(go_cmd(&tools::go_for(store, p)?, &store.join(".go"))?.args(["install", &format!("{path}@{v}")]).env("GOBIN", dir.join("bin")))?;
         }
         ("gem", name) => {
             // zq: native extensions are built for today's ruby; after a ruby slot change, delete the store dir and re-sync.
@@ -2333,12 +2392,15 @@ fn install(p: &Pkg, lock: &mut Lock, dir: &Path, label: &str) -> Res<()> {
                     build_logged(c, label, &format!("{} build: {build}", p.src), &build_log(dir)?)?;
                     let _ = fs::remove_dir_all(&src);
                 }
-                None => extract(&file, dir, file_name, false)?,
+                None => extract(&file, dir, file_name, p.kind().0 == tools::SECTION)?,
             }
             let _ = fs::remove_file(&file);
+            if p.src.starts_with("toolchains:node@") {
+                tools::finish_node(dir)?;
+            }
         }
     }
-    fs::write(dir.join(OK_MARK), "").map_err(|e| e.to_string())
+    fs::write(dir.join(OK_MARK), tools::marker(store, p, &v)).map_err(|e| e.to_string())
 }
 
 /// `<store>/.logs/build-NAME.log` for the install into `<store>/NAME/VERSION` (prune skips dot dirs).
@@ -2705,13 +2767,17 @@ fn unlink_dest(dest: &Path, dir: &Path) {
 fn prune(paths: &Paths, pkgs: &BTreeMap<String, Pkg>, lock: &BTreeMap<String, Lock>, linked: &[String], envs: &[&str], reported: &[&str]) {
     let mut header = false;
     // old versions a saved generation still names: `grabbit rollback` relinks them
-    let history = history::kept_dirs(paths, history_keep(paths));
+    let mut history = history::kept_dirs(paths, history_keep(paths));
+    // and toolchains an install still runs on
+    let running = tools::linked(&paths.store);
+    let in_use = |dir: &Path| running.iter().any(|t| t.starts_with(dir));
+    history.extend(running.iter().cloned());
     for pkg_dir in read_dir(&paths.store) {
         let name = pkg_dir.file_name().unwrap().to_string_lossy().into_owned();
         if envs.contains(&name.as_str()) || name.starts_with('.') || ["bin", "bin.new", "bin.old", "share"].contains(&name.as_str()) {
             continue; // an environment's generations, the profile, the runner, completions and man pages
         }
-        if !pkgs.contains_key(&name) {
+        if !pkgs.contains_key(&name) && !in_use(&pkg_dir) {
             if !reported.contains(&name.as_str()) {
                 if !std::mem::replace(&mut header, true) {
                     eprintln!("{}", ui::section("removed", "(no longer in packages.yaml)"));

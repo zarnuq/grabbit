@@ -7,13 +7,13 @@ use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs;
 use std::os::unix::process::CommandExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-use crate::{FORGES, Lock, Paths, Pkg, Res, help, prepare_one, read_dir, source_id_ok, ui};
+use crate::{FORGES, Lock, OK_MARK, Paths, Pkg, Prepared, Res, help, prepare_one, publish_link, read_dir, source_id_ok, tools, ui};
 
 /// zq: fixed ages; an `options:` setting is the upgrade path if they ever need tuning.
 const RESOLVE_EVERY: Duration = Duration::from_secs(24 * 3600);
@@ -37,6 +37,11 @@ struct Entry {
 
 fn root(paths: &Paths) -> PathBuf {
     paths.store.join(".x")
+}
+
+/// The toolchain links x's installs run through.
+pub fn links_dir(paths: &Paths) -> PathBuf {
+    root(paths).join(".tools")
 }
 
 /// grabbit's own layout under .x: <key>/<version>, like the store's <name>/<version>.
@@ -108,44 +113,100 @@ pub fn cli(args: &[OsString]) -> Res<()> {
     Err(format!("{}: {}", file.display(), Command::new(&file).args(rest).exec()))
 }
 
-/// Install SOURCE:ID under `.x` if needed; the file to run, and the held `.x` lock.
-fn install(paths: &Paths, section: &str, id: &str, cmd: Option<&str>) -> Res<(PathBuf, fs::File)> {
-    let root = root(paths);
-    fs::create_dir_all(&root).map_err(|e| format!("{}: {e}", root.display()))?;
-    let guard_path = root.join(".lock");
-    let guard = fs::OpenOptions::new().create(true).write(true).truncate(false).open(&guard_path).map_err(|e| format!("{}: {e}", guard_path.display()))?;
-    guard.lock().map_err(|e| format!("{}: {e}", guard_path.display()))?;
-    let lock_path = root.join("x.lock");
-    let mut entries: BTreeMap<String, Entry> = match fs::read_to_string(&lock_path) {
+type Entries = BTreeMap<String, Entry>;
+
+/// The held `.x` lock, and what x.lock has.
+fn open(root: &Path) -> Res<(fs::File, Entries)> {
+    fs::create_dir_all(root).map_err(|e| format!("{}: {e}", root.display()))?;
+    let path = root.join(".lock");
+    let guard = fs::OpenOptions::new().create(true).write(true).truncate(false).open(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    guard.lock().map_err(|e| format!("{}: {e}", path.display()))?;
+    let entries = match fs::read_to_string(root.join("x.lock")) {
         Ok(s) => toml::from_str(&s).unwrap_or_default(), // a damaged cache only costs a resolve
         Err(_) => BTreeMap::new(),
     };
-    let key = key(section, id);
-    let xpaths = xpaths(paths);
-    let pkg = Pkg { src: format!("{section}:{id}"), ..Default::default() };
-    let old = entries.get(&key);
+    Ok((guard, entries))
+}
+
+fn save(root: &Path, entries: &Entries) -> Res<()> {
+    let body = toml::to_string(entries).map_err(|e| e.to_string())?;
+    let (path, tmp) = (root.join("x.lock"), root.join("x.lock.tmp"));
+    fs::write(&tmp, body).and_then(|_| fs::rename(&tmp, &path)).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// KEY resolved (at most once a day) and installed under `.x`, its entry and last use recorded.
+fn refresh(xpaths: &Paths, key: &str, pkg: &Pkg, entries: &mut Entries) -> Res<Prepared> {
+    let old = entries.get(key);
     let stale = old.is_none_or(|e| now().saturating_sub(e.resolved) >= RESOLVE_EVERY.as_secs());
-    let (prepared, resolved) = match prepare_one(&xpaths, &key, &pkg, old.map(|e| &e.lock), stale) {
+    let (prepared, resolved) = match prepare_one(xpaths, key, pkg, old.map(|e| &e.lock), stale) {
         // offline: what an earlier run installed still runs, and the next run tries again
-        Err(e) if stale && let Some(o) = old => {
-            eprintln!("{} {section}:{id}: {e}; running the copy from an earlier run", ui::yellow("warning:"));
-            (prepare_one(&xpaths, &key, &pkg, Some(&o.lock), false)?, o.resolved)
+        Err(e) if let Some(o) = old && let dir = xpaths.installed_dir(key, &o.lock) && dir.join(OK_MARK).exists() && !tools::broken(pkg, &dir) => {
+            eprintln!("{} {}: {e}; running the copy from an earlier run", ui::yellow("warning:"), pkg.src);
+            (Prepared { want: o.lock.clone(), dir, replacement: false, held: false }, o.resolved)
         }
         r => (r?, if stale { now() } else { old.map_or(now(), |e| e.resolved) }),
     };
-    let changed = old.is_none_or(|o| o.lock.version != prepared.want.version);
-    if changed {
-        eprintln!("{}", ui::step(format!("{section}:{id} {}", prepared.want.version)));
+    if old.is_none_or(|o| o.lock.version != prepared.want.version) {
+        eprintln!("{}", ui::step(format!("{} {}", pkg.src, prepared.want.version)));
     }
-    let version = prepared.want.version.clone();
-    entries.insert(key.clone(), Entry { resolved, lock: prepared.want });
-    let body = toml::to_string(&entries).map_err(|e| e.to_string())?;
-    let tmp = root.join("x.lock.tmp");
-    fs::write(&tmp, body).and_then(|_| fs::rename(&tmp, &lock_path)).map_err(|e| format!("{}: {e}", lock_path.display()))?;
+    entries.insert(key.to_string(), Entry { resolved, lock: prepared.want.clone() });
+    save(&xpaths.store, entries)?;
     // last used, for prune; older versions go in prune, not here: a command an earlier run
     // started may still be reading its files
-    let pkg_dir = root.join(&key);
-    fs::write(pkg_dir.join(USED), version.as_bytes()).map_err(|e| format!("{}: {e}", pkg_dir.display()))?;
+    let dir = xpaths.store.join(key);
+    fs::write(dir.join(USED), prepared.want.version.as_bytes()).map_err(|e| format!("{}: {e}", dir.display()))?;
+    Ok(prepared)
+}
+
+/// Point `.x/.tools/KEY` at a toolchain: the one packages.yaml's entries use, else a copy of
+/// x's own. What x installs names it by that link, so either can go and the other take over.
+fn provide(paths: &Paths, xpaths: &Paths, key: &str, pkg: &Pkg, entries: &mut Entries) -> Res<PathBuf> {
+    let tool = key.split('@').next().unwrap_or(key);
+    // (each of their links, so the store keeps the one a package here runs on)
+    let theirs = tools::at(&paths.store, key).or_else(|| tools::any(&paths.store, tool));
+    let targets = match theirs.as_deref().and_then(|t| Some((t.file_name()?.to_str()?, tools::version(t)))) {
+        Some((their_key, v)) => tools::links(&paths.store, their_key, &v),
+        None => vec![refresh(xpaths, key, pkg, entries)?.dir; 2],
+    };
+    let version = tools::version(&targets[0]);
+    for (link, target) in tools::links(&xpaths.store, key, &version).into_iter().zip(targets) {
+        if fs::read_link(&link).ok().as_ref() != Some(&target) {
+            fs::create_dir_all(link.parent().unwrap_or(&link))
+                .and_then(|_| publish_link(&target, &link, fs::symlink_metadata(&link).is_ok()))
+                .map_err(|e| format!("{}: {e}", link.display()))?;
+        }
+    }
+    Ok(tools::link(&xpaths.store, key))
+}
+
+/// A toolchain for a command that found none in the store: x's copy, fetched if it has none.
+pub fn toolchain(paths: &Paths, key: &str) -> Res<PathBuf> {
+    let xpaths = xpaths(paths);
+    // a run that is installing holds the lock while it asks for the ones it just provided
+    if let Some(l) = tools::at(&xpaths.store, key)
+        && fs::File::open(xpaths.store.join(".lock")).is_ok_and(|f| f.try_lock().is_err())
+    {
+        return Ok(l);
+    }
+    let (_guard, mut entries) = open(&xpaths.store)?;
+    let pkg = Pkg { src: format!("{}:{key}", tools::SECTION), ..Default::default() };
+    provide(paths, &xpaths, key, &pkg, &mut entries)
+}
+
+/// Install SOURCE:ID under `.x` if needed; the file to run, and the held `.x` lock.
+fn install(paths: &Paths, section: &str, id: &str, cmd: Option<&str>) -> Res<(PathBuf, fs::File)> {
+    let xpaths = xpaths(paths);
+    let (guard, mut entries) = open(&xpaths.store)?;
+    let key = key(section, id);
+    // the package and the toolchains it needs, those first
+    let mut all = BTreeMap::from([(key.clone(), Pkg { src: format!("{section}:{id}"), ..Default::default() })]);
+    tools::fill_in(&mut all);
+    let pkg = all.remove(&key).unwrap_or_default();
+    let mut needed: Vec<(&String, &Pkg)> = all.iter().collect();
+    needed.sort_by_key(|(_, p)| tools::stage(p));
+    // offline, a package that is installed may not need them
+    let provided = needed.into_iter().try_for_each(|(k, p)| provide(paths, &xpaths, k, p, &mut entries).map(drop));
+    let prepared = refresh(&xpaths, &key, &pkg, &mut entries).map_err(|e| provided.err().unwrap_or(e))?;
     let wanted = cmd.map_or_else(|| command_name(section, id), String::from);
     let bins = crate::bins(&wanted, &pkg, &prepared.dir)?;
     let file = match bins.iter().find(|(name, _)| *name == wanted) {
@@ -192,6 +253,12 @@ pub fn prune(paths: &Paths) {
         }
     }
     entries.retain(|k, _| root.join(k).is_dir());
+    // toolchain links that lead nowhere, or that no package here runs on any more
+    let used: Vec<String> = entries.iter().map(|(k, e)| tools::version(&xp.installed_dir(k, &e.lock))).collect();
+    let named = |l: &Path| l.file_name().and_then(|n| n.to_str()).is_some_and(|n| used.iter().any(|u| u == n));
+    for link in read_dir(&links_dir(paths)).into_iter().filter(|l| !l.exists() || (tools::is_line(l) && !named(l))) {
+        let _ = fs::remove_file(&link);
+    }
     // go installs share .x/.go: it goes with the last of them
     if !entries.keys().any(|k| k.starts_with("go-")) {
         let _ = fs::remove_dir_all(root.join(".go"));
