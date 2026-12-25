@@ -62,7 +62,9 @@ grabbit sync              # make the disk match
 grabbit why nc            # which package or environment provides a command
 grabbit list              # every package, its source and installed version
 grabbit remove npm:prettier   # out of packages.yaml, then sync
-grabbit search            # full-screen picker over every source
+grabbit search            # full-screen picker over every source; NAME@1.2 finds one version
+grabbit add npm:prettier@3.9  # add a package, held at 3.9.x
+grabbit add kali:nmap@7.991   # the same for an environment, pinned to the exact version
 grabbit update            # newest versions, then sync
 grabbit rollback          # undo the last update of the plain packages
 grabbit x npm:cowsay hi   # run a package once, without adding it

@@ -5,7 +5,7 @@ use crate::{Hold, Lock, OK_MARK, Paths, Pkg, Res, env_pkg, read_dir, ui};
 use std::collections::BTreeMap;
 use std::fs;
 
-/// What packages.yaml asks for: `latest`, or the hold.
+/// What packages.yaml asks for: `latest`, or the hold (an environment entry's pin is in `list`).
 fn requested(p: &Pkg) -> String {
     match &p.hold {
         Some(Hold::Keep) => "held".into(),
@@ -40,7 +40,9 @@ pub(super) fn list(plain: &BTreeMap<String, Pkg>, envs: &[env_pkg::Ctx], env_pkg
         for p in mine {
             let spec = p.kind().1;
             let v = current.as_ref().and_then(|(_, vs)| vs.get(env.installed_name(spec))).cloned();
-            rows.push((spec.to_string(), v, source.clone(), "latest".into()));
+            let (name, pin) = spec.split_at(env_pkg::unpinned(spec).len());
+            let asked = if pin.is_empty() { "latest" } else { pin.trim_start_matches('=') };
+            rows.push((name.to_string(), v, source.clone(), asked.into()));
         }
     }
     const MISSING: &str = "missing";
@@ -110,6 +112,12 @@ pub(super) fn info(paths: &Paths, plain: &BTreeMap<String, Pkg>, envs: &[env_pkg
         .iter()
         .filter(|(n, p)| matches(n, p) || n.split_once('/').is_some_and(|(_, spec)| spec == query))
         .collect();
+    // else a pinned one by its name
+    let bare = |(n, p): &(&String, &Pkg)| {
+        let n = env_pkg::unpinned(n);
+        env_pkg::unpinned(&p.src).to_lowercase() == q || n == query || n.split_once('/').is_some_and(|(_, spec)| spec == query)
+    };
+    let found = if found.is_empty() { env_pkgs.iter().filter(bare).collect() } else { found };
     let (name, p) = match found[..] {
         [one] => one,
         [] => return Err(format!("{query} is not in packages.yaml (grabbit list shows what is)")),
@@ -119,6 +127,9 @@ pub(super) fn info(paths: &Paths, plain: &BTreeMap<String, Pkg>, envs: &[env_pkg
     let env = envs.iter().find(|c| c.name == env_name).ok_or(format!("no environment {env_name}"))?;
     println!("{name}");
     println!("  source:   environment {env_name} ({} backend)", env.backend());
+    if let Some(pin) = Some(&spec[env_pkg::unpinned(spec).len()..]).filter(|p| !p.is_empty()) {
+        println!("  pinned:   {}", pin.trim_start_matches('='));
+    }
     match env.current_versions() {
         Some((g, vs)) => match vs.get(env.installed_name(spec)) {
             Some(v) => println!("  version:  {v} (generation {g})"),

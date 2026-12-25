@@ -191,7 +191,7 @@ fn list_and_info_show_sources_holds_and_versions() {
 fn add_checks_the_version_before_writing() {
     let f = Fixture::new();
     f.executable("commands/curl", "#!/bin/sh\nprintf '{\"versions\":{\"3.8.1\":{},\"3.9.4\":{}}}'\n");
-    let config = "# mine\nnpm:\n  semver:\npypi:\n  python: { libs: [rich] }\nalpine:\n  packages: {jq: null}\n";
+    let config = "# mine\nnpm:\n  semver:\npypi:\n  python: { libs: [rich] }\nalpine:\n  packages: {jq=1.8.2-r0: null}\narch:\n  packages: {}\n";
     f.manifest(config);
     snap("add_version", &f, &[
         &["add", "npm:prettier@4"],
@@ -201,9 +201,20 @@ fn add_checks_the_version_before_writing() {
         &["add", "npm:semver@7.5"],
         &["add", "pypi:rich@13"],
         &["add", "alpine:nmap@7.9"],
+        &["add", "alpine:jq"],
+        &["add", "alpine:jq=1.7.1-r0"],
+        &["add", "alpine:nmap=7: x"],
+        &["add", "arch:nmap@7.9"],
         &["add", "flathub:org.gimp.GIMP@3"],
     ]);
     assert_eq!(fs::read_to_string(f.path("config/grabbit/packages.yaml")).unwrap(), config);
+}
+
+#[test]
+fn a_pinned_module_package_is_listed_once() {
+    let f = Fixture::new();
+    f.manifest("kali:\n  packages:\n    kali-menu=2026.1.0:\n    nmap:\n    nmap=2:7.9~rc1-1:\n");
+    snap("pinned_entries", &f, &[&["list"], &["info", "kali-menu"], &["info", "kali:nmap"], &["info", "nmap=2:7.9~rc1-1"], &["add", "kali:nmap=8"]]);
 }
 
 #[test]

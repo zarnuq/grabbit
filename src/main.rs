@@ -132,10 +132,14 @@ fn hold_matches(prefix: &str, v: &str) -> bool {
 }
 
 /// Order versions as numbers part by part (1.10 after 1.9), text parts as text.
+/// A number that ends a text part counts as one too (r10 after r9, rc10 after rc9).
 fn version_key(v: &str) -> Vec<(u64, String)> {
     v.trim_start_matches('v').split(['.', '-', '+', '_']).map(|p| match p.parse::<u64>() {
         Ok(n) => (n, String::new()),
-        Err(_) => (0, p.to_string()),
+        Err(_) => {
+            let text = p.trim_end_matches(|c: char| c.is_ascii_digit());
+            (0, format!("{text}{:0>20}", &p[text.len()..]))
+        }
     }).collect()
 }
 
@@ -377,17 +381,15 @@ fn cli() -> Res<()> {
         };
         let (section, name) = spec.split_once(':').ok_or_else(|| help::usage_error(&format!("'{spec}' is not SOURCE:NAME"), "grabbit add <SOURCE:NAME>"))?;
         let is_env = envs.contains_key(section);
-        let (name, want) = match name.rsplit_once('@') {
-            // a pacman package may have an @ in its name; before a number it is a version
-            Some((_, v)) if is_env && !v.trim_start_matches('v').starts_with(|c: char| c.is_ascii_digit()) => (name, None),
-            _ => search::split_version(name)?,
-        };
+        let (name, want) = search::split_version(name)?;
         if section == "lib" {
             return add_lib(&paths, name, want, &plain_pkgs_and_envs(&env_pkgs, &plain), guard);
         }
-        if let Some(v) = want.filter(|_| section == "flathub" || is_env) {
+        if let Some(v) = want.filter(|_| section == "flathub") {
             return Err(format!("{section} only has the version it publishes now; leave off @{v}"));
         }
+        let split = |name: &str| if is_env { env_pkg::unpinned(name).len() } else { name.len() };
+        let (base, version) = name.split_at(split(name));
         let appimage = section == "appimage";
         if section == "flathub" && !flathub_id_ok(name) {
             return Err(help::usage_error(&format!("'{name}' is not a Flathub app id"), "grabbit add flathub:<APP.ID> (e.g. flathub:com.usebottles.bottles)"));
@@ -400,12 +402,33 @@ fn cli() -> Res<()> {
             let all: Vec<&str> = SOURCES.iter().copied().chain(["lib"]).chain(envs.keys().map(String::as_str)).collect();
             return Err(format!("unknown source '{section}' [possible values: {}]", all.join(", ")));
         }
-        if name.is_empty() || name.chars().any(|c| c.is_whitespace() || "\"'#:{}[],&*!|>%`".contains(c)) {
+        let version_ok = version.chars().all(|c| c.is_ascii_alphanumeric() || "=~.+:_-".contains(c)) && !version.ends_with([':', '=', '~']);
+        if base.is_empty() || base.chars().any(|c| c.is_whitespace() || "\"'#:{}[],&*!|>%`".contains(c)) || !version_ok {
             return Err(format!("'{name}' is not a package name"));
         }
+        // an environment's NAME@VERSION is its entry NAME=EXACT-VERSION; one typed that way has to
+        // exist too (apk also takes NAME~VERSION, any version that starts so)
+        let pinned = match (want, version.strip_prefix('=')) {
+            _ if !is_env => None,
+            (Some(_), _) if !version.is_empty() => return Err(format!("'{name}' already names a version; leave off the @")),
+            (Some(v), _) => Some(ctx(section)?.pin(base, v, false)?),
+            (None, Some(v)) => Some(ctx(section)?.pin(base, v, true)?),
+            (None, None) if version.is_empty() => None,
+            (None, None) => {
+                let env = ctx(section)?;
+                if env.backend() != "apk" {
+                    return Err(format!("'{name}' is not a package name"));
+                }
+                env.pin(base, version.trim_start_matches(['~', '=']), false)?;
+                None
+            }
+        };
+        let (name, want) = if pinned.is_some() { (pinned.as_deref().unwrap_or(name), None) } else { (name, want) };
+        let version = &name[split(name)..];
         let listed = pkgs_listed(&plain_pkgs_and_envs(&env_pkgs, &plain));
-        if listed.contains(&format!("{section}:{name}").to_lowercase()) {
-            return Err(search::listed_note(section, name, want, &listed));
+        if listed.contains(&format!("{section}:{base}").to_lowercase()) {
+            let want = want.or(Some(version.trim_start_matches('=')).filter(|v| !v.is_empty()));
+            return Err(search::listed_note(section, base, want, &listed));
         }
         if let Some(v) = want {
             source_id_ok(section, name)?;
@@ -430,7 +453,8 @@ fn cli() -> Res<()> {
             }
             false => search::add_to_yaml(&text, section, name, want, is_env)?,
         };
-        return save_added(&paths, spec, &new, guard, |p| {
+        let said = if is_env { format!("{section}:{name}") } else { spec.clone() };
+        return save_added(&paths, &said, &new, guard, |p| {
             p.len() > pkgs_count(&env_pkgs, &plain)
         });
     }
@@ -518,7 +542,7 @@ fn cli() -> Res<()> {
         Some("update") => {
             let (mut names, mut update_envs) = (Vec::new(), Vec::new());
             for n in &args[1..] {
-                let in_env = env_pkgs.get(n).or_else(|| env_pkgs.iter().find(|(k, _)| k.split_once('/').is_some_and(|(_, p)| p == n)).map(|(_, p)| p));
+                let in_env = env_pkgs.get(n).or_else(|| env_pkgs.iter().find(|(k, _)| k.split_once('/').is_some_and(|(_, p)| p == n || env_pkg::unpinned(p) == n)).map(|(_, p)| p));
                 match (plain.contains_key(n), in_env, envs.contains_key(n)) {
                     (true, _, _) => names.push(n.as_str()),
                     (_, Some(p), _) => update_envs.push(p.kind().0),
@@ -693,6 +717,7 @@ fn pkgs_listed(pkgs: &[&Pkg]) -> std::collections::BTreeSet<String> {
     let mut out = std::collections::BTreeSet::new();
     for p in pkgs {
         let (k, id) = p.kind();
+        let id = if SOURCES.contains(&k) { id } else { env_pkg::unpinned(id) };
         out.insert(format!("{k}:{}", id.to_lowercase()));
         for lib in p.libs.iter().flatten() {
             let n = search::py_norm(lib);
@@ -778,6 +803,9 @@ fn remove(paths: &Paths, spec: &str, plain: &BTreeMap<String, Pkg>, env_pkgs: &B
             p.src.to_lowercase() == q || n.as_str() == spec || key == spec || spec.split_once(':').is_some_and(|(s, k)| p.kind().0 == s && key == k)
         })
         .collect();
+    // else a pinned entry by its name: kali:nmap or nmap for nmap=7.95-1
+    let bare = |(n, p): &(&String, &Pkg)| n.split_once('/').is_some_and(|(_, k)| env_pkg::unpinned(k) == spec) || env_pkg::unpinned(&p.src).to_lowercase() == q;
+    let hits = if hits.is_empty() { env_pkgs.iter().filter(bare).map(|(n, p)| (n, p, true)).collect() } else { hits };
     let (name, pkg, is_env) = match hits[..] {
         [one] => one,
         [] => return Err(format!("{spec} is not in packages.yaml (grabbit list shows what is)")),
@@ -794,7 +822,10 @@ fn remove(paths: &Paths, spec: &str, plain: &BTreeMap<String, Pkg>, env_pkgs: &B
     let count = plain.len() + env_pkgs.len();
     let msg = format!("removed {name} from");
     let fail = format!("removing {name} didn't take in packages.yaml (does a module list it too?)");
-    save_edit(paths, (&msg, &fail), &new, guard, |p| !p.contains_key(name) && p.len() + 1 == count)
+    // without its pin, a module's package is back as the module lists it
+    let unpinned = format!("{section}/{}", env_pkg::unpinned(key));
+    let back = |p: &BTreeMap<String, Pkg>| usize::from(is_env && p.contains_key(&unpinned) && !env_pkgs.contains_key(&unpinned));
+    save_edit(paths, (&msg, &fail), &new, guard, |p| !p.contains_key(name) && p.len() + 1 == count + back(p))
 }
 
 fn help_or_version(args: &[String]) -> Option<i32> {
@@ -1058,7 +1089,9 @@ fn load_manifest(path: &Path) -> Res<(BTreeMap<String, Pkg>, BTreeMap<String, en
                 entries.entry(k).or_insert(v);
             }
             for p in m.packages {
-                packages.entry(p.to_string()).or_insert(Value::Null);
+                if !packages.keys().any(|k| env_pkg::unpinned(k) == *p) {
+                    packages.insert(p.to_string(), Value::Null);
+                }
             }
         }
         let env: env_pkg::Env = serde_norway::to_value(&entries)
@@ -3123,6 +3156,7 @@ mod tests {
         assert_eq!(newest_held("1.2", vs), Some("1.2.10"));
         assert_eq!(newest_held("1.2.11-beta", vs), Some("1.2.11-beta"));
         assert_eq!(newest_held("2", vs), None);
+        assert!(version_key("3.4-r10") > version_key("3.4-r9") && version_key("1.0-rc10") > version_key("1.0-rc9") && version_key("1.10") > version_key("1.9"));
         let f = env::temp_dir().join(format!("grabbit-holds-{}.yaml", std::process::id()));
         let load = |y: &str| {
             fs::write(&f, y).unwrap();

@@ -1,0 +1,59 @@
+---
+source: tests/cli.rs
+expression: "text.join(\"\\n\\n\")"
+---
+$ grabbit list
+exit: 0
+--- stdout
+Package    Version  Source            Requested
+kali-menu  missing  kali (not built)  2026.1.0
+nmap       missing  kali (not built)  latest
+nmap       missing  kali (not built)  2:7.9~rc1-1
+--- store
+bin/
+
+
+$ grabbit info kali-menu
+exit: 0
+--- stdout
+kali/kali-menu=2026.1.0
+  source:   environment kali (apt backend)
+  pinned:   2026.1.0
+  version:  not built (grabbit sync builds it)
+  commands: grabbit why CMD, or grabbit env kali search CMD
+--- store
+bin/
+
+
+$ grabbit info kali:nmap
+exit: 0
+--- stdout
+kali/nmap
+  source:   environment kali (apt backend)
+  version:  not built (grabbit sync builds it)
+  commands: grabbit why CMD, or grabbit env kali search CMD
+--- store
+bin/
+
+
+$ grabbit info nmap=2:7.9~rc1-1
+exit: 0
+--- stdout
+kali/nmap=2:7.9~rc1-1
+  source:   environment kali (apt backend)
+  pinned:   2:7.9~rc1-1
+  version:  not built (grabbit sync builds it)
+  commands: grabbit why CMD, or grabbit env kali search CMD
+--- store
+bin/
+
+
+$ grabbit add kali:nmap=8
+exit: 1
+--- stderr
+error: not built yet (for search only: grabbit env kali bootstrap)
+--- store
+.desktop-bin/xdg-open
+.grabbit-run
+.lock
+bin/

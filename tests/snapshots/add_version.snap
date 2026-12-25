@@ -59,8 +59,54 @@ bin/
 $ grabbit add alpine:nmap@7.9
 exit: 1
 --- stderr
-error: alpine only has the version it publishes now; leave off @7.9
+error: not built yet (for search only: grabbit env alpine bootstrap)
 --- store
+.desktop-bin/xdg-open
+.grabbit-run
+.lock
+bin/
+
+
+$ grabbit add alpine:jq
+exit: 1
+--- stderr
+error: alpine:jq is already in packages.yaml
+--- store
+.desktop-bin/xdg-open
+.grabbit-run
+.lock
+bin/
+
+
+$ grabbit add alpine:jq=1.7.1-r0
+exit: 1
+--- stderr
+error: not built yet (for search only: grabbit env alpine bootstrap)
+--- store
+.desktop-bin/xdg-open
+.grabbit-run
+.lock
+bin/
+
+
+$ grabbit add alpine:nmap=7: x
+exit: 1
+--- stderr
+error: 'nmap=7: x' is not a package name
+--- store
+.desktop-bin/xdg-open
+.grabbit-run
+.lock
+bin/
+
+
+$ grabbit add arch:nmap@7.9
+exit: 1
+--- stderr
+error: arch: pacman entries can't name a version, leave off @7.9; an archive.archlinux.org date in sources: holds the whole environment
+--- store
+.desktop-bin/xdg-open
+.grabbit-run
 .lock
 bin/
 
@@ -70,5 +116,7 @@ exit: 1
 --- stderr
 error: flathub only has the version it publishes now; leave off @3
 --- store
+.desktop-bin/xdg-open
+.grabbit-run
 .lock
 bin/

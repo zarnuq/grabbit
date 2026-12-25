@@ -36,7 +36,7 @@ pub const TOP: &[Cmd] = &[
         opts: &[("--plain", "Tab-separated SOURCE:NAME, version and description per line"), HELP],
         ..cmd("search", "[OPTIONS] [QUERY]", "Search npm, PyPI, crates.io, the AUR and every environment's repos")
     },
-    Cmd { args: &[("<SOURCE:NAME>", "As grabbit search shows it, e.g. npm:prettier or arch:aur/termius; SOURCE:NAME@VERSION holds it at that version; lib:NAME adds a Python library to the pypi libs list; appimage:OWNER/REPO adds a GitHub AppImage; flathub:APP.ID adds a Flathub app")], ..cmd("add", "<SOURCE:NAME>", "Add a package to packages.yaml, then sync") },
+    Cmd { args: &[("<SOURCE:NAME>", "As grabbit search shows it, e.g. npm:prettier or arch:aur/termius; SOURCE:NAME@VERSION keeps it at that version (a hold, or in a Kali, Debian, Ubuntu or Alpine environment a pin); lib:NAME adds a Python library to the pypi libs list; appimage:OWNER/REPO adds a GitHub AppImage; flathub:APP.ID adds a Flathub app")], ..cmd("add", "<SOURCE:NAME>", "Add a package to packages.yaml, then sync") },
     Cmd {
         args: &[("<SOURCE:NAME>", "The section and id (npm:prettier, kali:nmap), or the packages.yaml key; lib:NAME removes a Python library from the libs list")],
         ..cmd("remove", "<SOURCE:NAME>", "Remove a package from packages.yaml, then sync")

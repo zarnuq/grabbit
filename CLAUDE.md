@@ -145,7 +145,13 @@ install -m755 target/release/grabbit ~/.local/bin/grabbit   # clippy and test do
   so Kali-only tools score near zero. `NAME@VERSION` (`parse_query`, `split_version`; chars from
   `hold_prefix`): `at_version` checks each name match's list from `versions` with `newest_held`,
   so the row shows what the hold installs, and sets `Hit.at`, which `spec()` appends for `add`;
-  environments and the AUR compare their current version (`repo_has`) and are never held.
+  environments compare what their repos have (`repo_has`; apt through `madison`). Where entries can
+  name a version (`Ctx::pins`: apt, apk) `Hit.at` is the exact version and `add` writes
+  `NAME=VERSION` (`Ctx::pin` checks a typed one against `repo_versions`); `unpinned` gives the name back for the listed set,
+  `list`, `info`, `remove`, `update` and the module's own packages. `APPLY` writes apt preferences
+  (priority 1001) for each pin and its source's other packages, and removes them after
+  `full-upgrade`, which would otherwise move them to a newer version the sources also have.
+  The AUR refuses broad queries: `aur_by_name` takes the best names of `packages.gz` instead.
   `installable` leaves out releases without an AppImage, there and in `resolve`. `cached` keeps
   one fetch (or failure) per file across overlapping searches; `SEARCHING` keeps curl quiet
   under the picker and reads crate versions from the index instead of the API. `sync` warns when two plain packages link one command. The picker is

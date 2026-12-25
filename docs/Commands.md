@@ -6,7 +6,7 @@ grabbit check [--notify]      list packages with a newer upstream version
 grabbit doctor                check local dependencies, links, staging paths, and environment setup
 grabbit why COMMAND           show which package or environment provides a command
 grabbit search [QUERY]        search every source; no query opens the picker; NAME@VERSION finds one version
-grabbit add SOURCE:NAME       add a package to packages.yaml (keeps comments), then sync; SOURCE:NAME@VERSION holds it there
+grabbit add SOURCE:NAME       add a package to packages.yaml (keeps comments), then sync; SOURCE:NAME@VERSION keeps it there
 grabbit remove SOURCE:NAME    remove a package from packages.yaml (keeps comments), then sync
 grabbit list                  list packages.yaml's packages, their sources and installed versions
 grabbit info NAME             one package's source, hold, locked version, hash, store dir, commands and dest
@@ -40,9 +40,9 @@ grabbit help [COMMAND]
 
 `sync --dry-run` previews local installs, removals, link changes, and environment builds or switches without contacting sources or writing the store. A package that needs resolution shows its version as pending, and new exports are known once its artifact is available.
 
-`list` prints one table: Package, Version (locked, or the environment's current generation's; `missing` when not installed), Source (`SOURCE:ID`, or the environment and its generation) and Requested (`latest`, `held`, or the hold's prefix). `list` and `info` read packages.yaml, the lock and the store; they fetch nothing. `info` takes the packages.yaml key, `SOURCE:ID`, or an environment package (`kali/nmap`, or `nmap` when one environment lists it).
+`list` prints one table: Package, Version (locked, or the environment's current generation's; `missing` when not installed), Source (`SOURCE:ID`, or the environment and its generation) and Requested (`latest`, `held`, the hold's prefix, or an environment entry's [pin](Environments.md)). `list` and `info` read packages.yaml, the lock and the store; they fetch nothing. `info` takes the packages.yaml key, `SOURCE:ID`, or an environment package (`kali/nmap`, or `nmap` when one environment lists it).
 
-`remove` takes `SOURCE:ID` (the section and the id `list` shows, like `npm:prettier` or `kali:nmap`), `SECTION:KEY`, the packages.yaml key alone, or `lib:NAME` for a library in the `libs` list. It deletes the entry with every line under it and keeps everything else as written. A package a [module](Modules.md) adds can't be removed this way: set `module: none`. Removing the last library of a `libs` list is refused; remove the whole entry.
+`remove` takes `SOURCE:ID` (the section and the id `list` shows, like `npm:prettier` or `kali:nmap`), `SECTION:KEY`, the packages.yaml key alone (a pinned `nmap=7.95-1` also by its name), or `lib:NAME` for a library in the `libs` list. It deletes the entry with every line under it and keeps everything else as written. A package a [module](Modules.md) adds can't be removed this way: set `module: none`. Removing the last library of a `libs` list is refused; remove the whole entry.
 
 `doctor` reports actionable local problems and exits nonzero if any check fails. It does not fetch package metadata or repair files. `why COMMAND` traces the installed profile link, shows other installed providers, and reports the first executable found on your current `PATH`.
 

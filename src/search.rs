@@ -29,7 +29,8 @@ pub struct Hit {
     /// 0..1 on a log scale, where the index reports one (npm, crates.io, the AUR)
     #[serde(default)]
     pub pop: Option<f32>,
-    /// the version asked for (NAME@VERSION), where adding it can hold it there
+    /// where adding it can keep it at the version asked for (NAME@VERSION): the hold prefix as
+    /// typed, or for an environment the exact version to pin
     #[serde(skip)]
     pub at: Option<String>,
 }
@@ -37,7 +38,11 @@ pub struct Hit {
 impl Hit {
     /// what `grabbit add` takes
     pub fn spec(&self) -> String {
-        format!("{}:{}{}", self.source, self.name, self.at.as_ref().map(|v| format!("@{v}")).unwrap_or_default())
+        let sep = if self.is_env() { '=' } else { '@' };
+        format!("{}:{}{}", self.source, self.name, self.at.as_ref().map(|v| format!("{sep}{v}")).unwrap_or_default())
+    }
+    pub fn is_env(&self) -> bool {
+        !crate::SOURCES.contains(&self.source.as_str())
     }
     /// as packages.yaml's listed set has it (the name lowercased; Flathub ids aren't)
     pub fn key(&self) -> String {
@@ -147,12 +152,23 @@ pub fn sources(envs: &[env_pkg::Ctx]) -> Vec<String> {
 /// A query's parts: the one source to ask, the name, the version.
 type Query<'a> = (Option<&'a str>, &'a str, Option<&'a str>);
 
-/// `[SOURCE:]NAME[@VERSION]` -> (source, name, version), all checked.
-pub fn parse_query<'a>(input: &'a str, sources: &[String]) -> Res<Query<'a>> {
-    let (only, q) = match input.split_once(':') {
+/// `SOURCE:REST` -> (source, rest). A colon after the @ is a version's epoch (vim@2:9.1).
+pub fn split_source(input: &str) -> (Option<&str>, &str) {
+    match input.split_once(':').filter(|(o, _)| !o.contains('@')) {
         Some((o, q)) => (Some(o), q),
         None => (None, input),
-    };
+    }
+}
+
+/// A version after an @, without its leading v: what `hold:` takes, and a distro's `2:1.0~rc1`.
+fn typed_version(v: &str) -> Option<&str> {
+    let v = v.trim_start_matches('v');
+    (!v.is_empty() && v.len() <= 64 && v.chars().all(|c| c.is_ascii_alphanumeric() || "._-+~:".contains(c))).then_some(v)
+}
+
+/// `[SOURCE:]NAME[@VERSION]` -> (source, name, version), all checked.
+pub fn parse_query<'a>(input: &'a str, sources: &[String]) -> Res<Query<'a>> {
+    let (only, q) = split_source(input);
     if let Some(o) = only.filter(|o| !sources.iter().any(|s| s == o)) {
         return Err(format!("unknown source '{o}' [possible values: {}]", sources.join(", ")));
     }
@@ -160,7 +176,7 @@ pub fn parse_query<'a>(input: &'a str, sources: &[String]) -> Res<Query<'a>> {
         Some(("", _)) => return Err("search for a name before the version: NAME@VERSION".into()),
         // still typing the version
         Some((q, "" | "v")) => (q, None),
-        Some((q, v)) => (q, Some(crate::hold_prefix(v).ok_or(format!("search for NAME@VERSION: {v:?} is not a version"))?)),
+        Some((q, v)) => (q, Some(typed_version(v).ok_or(format!("search for NAME@VERSION: {v:?} is not a version"))?)),
         None => (q, None),
     };
     valid_query(q)?;
@@ -170,16 +186,16 @@ pub fn parse_query<'a>(input: &'a str, sources: &[String]) -> Res<Query<'a>> {
 /// `NAME[@VERSION]`, as `grabbit add` takes it. An npm scope's leading @ is part of the name.
 pub fn split_version(name: &str) -> Res<(&str, Option<&str>)> {
     match name.rsplit_once('@').filter(|(n, _)| !n.is_empty()) {
-        Some((n, v)) => Ok((n, Some(crate::hold_prefix(v).ok_or(format!("{v:?} is not a version"))?))),
+        Some((n, v)) => Ok((n, Some(typed_version(v).ok_or(format!("{v:?} is not a version"))?))),
         None => Ok((name, None)),
     }
 }
 
-/// Whether `want` takes a distro's version, as a hold prefix would: without the epoch (`1:`),
-/// and with xbps's `_1` revision as a part of its own.
+/// Whether `want` takes a distro's version, as a hold prefix would: without the epoch (`1:`)
+/// unless `want` has one, and with what follows a `~` or xbps's `_` as a part of its own.
 pub fn repo_has(want: &str, version: &str) -> bool {
-    let v = version.split_once(':').map_or(version, |(_, v)| v);
-    crate::hold_matches(&want.replace('_', "-"), &v.replace('_', "-"))
+    let v = version.split_once(':').filter(|_| !want.contains(':')).map_or(version, |(_, v)| v);
+    crate::hold_matches(&want.replace(['_', '~'], "-"), &v.replace(['_', '~'], "-"))
 }
 
 pub fn valid_query(q: &str) -> Res<()> {
@@ -276,7 +292,7 @@ fn at_version(source: &str, q: &str, want: &str, mut hits: Vec<Hit>) -> (Vec<Hit
 
 /// A remote index's hits, best first, cached for an hour per query.
 fn remote(source: &str, q: &str) -> Res<Vec<Hit>> {
-    cached(&format!("{source}-{q}.v3.json"), || fetch_remote(source, q))
+    cached(&format!("{source}-{q}.v4.json"), || fetch_remote(source, q))
 }
 
 fn fetch_remote(source: &str, q: &str) -> Res<Vec<Hit>> {
@@ -361,7 +377,14 @@ fn fetch_remote(source: &str, q: &str) -> Res<Vec<Hit>> {
         // the AUR, for a pacman environment: source is that environment
         aur => {
             let env = aur.strip_prefix("aur@").ok_or("unknown source")?;
-            let v = curl_json(&format!("https://aur.archlinux.org/rpc/v5/search/{q}?by=name-desc"))?;
+            let mut v = curl_json(&format!("https://aur.archlinux.org/rpc/v5/search/{q}?by=name-desc"))?;
+            // a broad query (python, git) is refused; look the best names up instead
+            if v["error"].as_str().is_some_and(|e| e.starts_with("Too many")) {
+                v = aur_by_name(q)?;
+            }
+            if let Some(e) = v["error"].as_str() {
+                return Err(format!("AUR: {e}"));
+            }
             // Popularity: votes decayed by age, about 100 for the most used packages
             let one = |r: &Value| Hit {
                 pop: r["Popularity"].as_f64().map(|p| ((p * 10000.0 + 1.0).log10() / 6.0).clamp(0.0, 1.0) as f32),
@@ -372,6 +395,33 @@ fn fetch_remote(source: &str, q: &str) -> Res<Vec<Hit>> {
     };
     hits.sort_by_key(|h: &Hit| rank_key(q, h, h.rank_pop()));
     Ok(hits)
+}
+
+/// The AUR's details for the packages whose names match `q` best, from its list of all names.
+fn aur_by_name(q: &str) -> Res<Value> {
+    let names: Vec<String> = cached("aur-names.json", || {
+        let out = Command::new("sh")
+            .args(["-c", "curl -fsSL --max-time 30 -A grabbit https://aur.archlinux.org/packages.gz | gzip -dc"])
+            .output()
+            .map_err(|e| e.to_string())?;
+        let names: Vec<String> = String::from_utf8_lossy(&out.stdout).lines().filter(|l| !l.starts_with('#')).map(String::from).collect();
+        if names.is_empty() || !out.status.success() { Err("the AUR's name list didn't download".into()) } else { Ok(names) }
+    })?;
+    // zq: one request's worth, the closest and shortest names; a longer name needs more typed
+    const LOOKUP: usize = 250;
+    let mut best: Vec<&String> = names.iter().filter(|n| score(q, n, "") < 3).collect();
+    best.sort_by_key(|n| (score(q, n, ""), n.len(), *n));
+    let args = best.iter().take(LOOKUP).flat_map(|n| ["--data-urlencode".to_string(), format!("arg[]={n}")]);
+    let out = Command::new("curl")
+        .args(["-fsSL", "--max-time", "10", "-A", "grabbit"])
+        .args(args)
+        .arg("https://aur.archlinux.org/rpc/v5/info")
+        .output()
+        .map_err(|e| e.to_string())?;
+    if !out.status.success() {
+        return Err("AUR: HTTP error".into());
+    }
+    serde_json::from_slice(&out.stdout).map_err(|e| format!("AUR: {e}"))
 }
 
 /// AppImageHub's whole catalogue (about 3.5 MB), refreshed daily.
@@ -430,7 +480,7 @@ pub fn search(q: &str, want: Option<&str>, only: Option<&str>, envs: &[env_pkg::
         // each environment's repos, with its distro's popularity numbers where there are any
         let l: Vec<_> = envs
             .iter()
-            .map(|c| (c.name.clone(), sc.spawn(move || c.search_pkgs(q, want).map(|v| (v, distro_pop(c.backend()).map(|t| (t, c.is_pacman())))))))
+            .map(|c| (c, sc.spawn(move || c.search_pkgs(q, want).map(|v| (v, distro_pop(c.backend()).map(|t| (t, c.is_pacman())))))))
             .collect();
         for (src, h) in r {
             match h.join().unwrap_or_else(|_| Err("panicked".into())) {
@@ -448,9 +498,9 @@ pub fn search(q: &str, want: Option<&str>, only: Option<&str>, envs: &[env_pkg::
                         Some((table, pacman)) => table.get(&n).map(|p| share(*p as f64)).or(pacman.then(|| share(0.3))),
                         None => None,
                     };
-                    Hit { pop: p, ..hit(&env, n, ver, d) }
+                    Hit { pop: p, at: want.filter(|_| env.pins()).map(|_| ver.clone()), ..hit(&env.name, n, ver, d) }
                 })),
-                Err(e) => warn.push(format!("{env}: {e}")),
+                Err(e) => warn.push(format!("{}: {e}", env.name)),
             }
         }
     });
@@ -508,7 +558,7 @@ pub fn print(hits: &[Hit], listed: &BTreeSet<String>, plain: bool) {
         println!("  {:w$}  {}  {}  {desc}{mark}", h.label(), ui::dim(format!("{ver:vw$}")), ui::dim(bar(h.pop)));
     }
     println!("{}", ui::dim(match hits.iter().find(|h| h.at.is_some()) {
-        Some(h) => format!("add one, held at that version: grabbit add SOURCE:NAME@VERSION (e.g. grabbit add {})", h.spec()),
+        Some(h) => format!("add one and keep it at that version: grabbit add {}", h.spec()),
         None => "add one: grabbit add SOURCE:NAME (e.g. grabbit add npm:prettier)".into(),
     }));
 }
@@ -517,6 +567,7 @@ pub fn print(hits: &[Hit], listed: &BTreeSet<String>, plain: bool) {
 pub fn listed_note(source: &str, name: &str, want: Option<&str>, listed: &BTreeSet<String>) -> String {
     let how = match want {
         Some(v) if source == "pypi" && listed.contains(&format!("lib:{}", py_norm(name))) => format!("; pin it in the libs list: {name}=={v}"),
+        Some(v) if !crate::SOURCES.contains(&source) => format!("; to pin it, write it as {name}={v}"),
         Some(v) => format!("; to change its version, set hold: \"{v}\" there"),
         None => String::new(),
     };
@@ -900,6 +951,10 @@ mod tests {
         }
         assert_eq!(split_version("@google/gemini-cli"), Ok(("@google/gemini-cli", None)));
         assert_eq!(split_version("@google/gemini-cli@v0.9"), Ok(("@google/gemini-cli", Some("0.9"))));
+        assert_eq!(parse_query("vim@2:9.1", &src), Ok((None, "vim", Some("2:9.1"))));
+        assert_eq!(parse_query("npm:x@1.0~rc1", &src), Ok((Some("npm"), "x", Some("1.0~rc1"))));
+        assert!(repo_has("2:9.1.12-2+deb13u2", "2:9.1.12-2+deb13u2") && repo_has("2:9.1", "2:9.1.12-2") && !repo_has("1:9.1", "2:9.1.12-2"));
+        assert!(repo_has("1.7.24", "1.7.24~ds1-6") && repo_has("2.4.72-1~deb13u1", "2.4.72-1~deb13u1"));
         assert!(split_version("prettier@").is_err() && split_version("prettier@1 }").is_err());
         assert!(repo_has("3.12", "3.12.16-2") && repo_has("7.95", "1:7.95+dfsg-3kali1") && repo_has("1.2", "1.2_1"));
         assert!(!repo_has("3.1", "3.12.16-2") && !repo_has("1", "1:7.95-1"));

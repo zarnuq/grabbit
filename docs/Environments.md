@@ -20,14 +20,14 @@ tools:
     jq=1.8.2-r0:                     # pin a version
 ```
 
-A section named `kali`, `debian`, `ubuntu`, `arch`, `alpine`, `void` or `fedora` gets its backend, image and sources from a [module](Modules.md).
+A section named `kali`, `debian`, `ubuntu`, `arch`, `alpine`, `void` or `fedora` gets its backend, image and sources from a [module](Modules.md). Any other section names its module (`module: alpine`) or sets them itself.
 
 A section with no packages is **bootstrapped** by `sync`: its image and package indexes, nothing installed, so `grabbit search void:NAME` works before you pick anything. `grabbit env void bootstrap` (any module name) does the same and adds the section to packages.yaml when it isn't there. Emptying a section's packages switches it back to generation 0 (nothing exported; the other generations stay for rollback), and deleting the section deletes the environment with its generations and menu entries.
 
 ```yaml
 void:          # bootstrapped on the next sync
   packages:
-``` Any other section names its module (`module: alpine`) or sets them itself.
+```
 
 ## Settings
 
@@ -60,7 +60,21 @@ defaults:
   keep: 3
 ```
 
-Each package can take `testcmd` and `bin` (extra commands to put on `PATH`, or a rename: `bin: { certipy: certipy-ad }`). Pin a version with `name=version` (apt and apk). xbps and dnf take plain package names, which may have capitals (`perl-Text-CSV`).
+Each package can take `testcmd` and `bin` (extra commands to put on `PATH`, or a rename: `bin: { certipy: certipy-ad }`). xbps and dnf take plain package names, which may have capitals (`perl-Text-CSV`).
+
+### Pinning a version
+
+| Environment | How |
+|---|---|
+| Kali, Debian, Ubuntu (apt), Alpine (apk) | `name=version` as the entry, with the exact version: `nmap=7.991+dfsg-1kali1:`. `grabbit add kali:nmap@7.991` or Enter on a `nmap@7.991` search writes it for you, and refuses a version the repos don't have |
+| Arch (pacman) | no single packages; `sources` can hold every repo package at a date: `https://archive.archlinux.org/repos/2026/12/15/$repo/os/$arch`. `aur/` packages still build the newest |
+| Void, Fedora | not supported |
+
+With an apt pin, the packages built from the same source move to that version too, since they often need each other's exact version (`apache2` and `apache2-bin`).
+
+A pin works while the repos still have that version. Once they drop it, the next build fails (apt says `Version '…' for 'nmap' was not found`) and the current generation stays live. Kali's default source, `kali-last-snapshot`, changes only with a Kali release.
+
+You may not need one: a generation never changes by itself. Versions move when you run `grabbit update NAME` or change the section, and `grabbit env NAME rollback` goes back.
 
 Void and Fedora differ from the others in a few ways:
 

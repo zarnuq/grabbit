@@ -513,8 +513,10 @@ fi"#;
                 _ => ("+.@_/-", false),
             };
             let letter = |c: char| c.is_ascii_lowercase() || (upper && c.is_ascii_uppercase());
+            // a pinned version may have capitals too (Debian's 1.0+git20210101.A)
+            let version = pkg.find('=').unwrap_or(pkg.len());
             let ok = pkg.starts_with(|c: char| letter(c) || c.is_ascii_digit())
-                && pkg.chars().all(|c| letter(c) || c.is_ascii_digit() || extra.contains(c));
+                && pkg.char_indices().all(|(i, c)| letter(c) || c.is_ascii_digit() || extra.contains(c) || (i > version && c.is_ascii_uppercase()));
             if !ok {
                 return Err(format!("{}: not a{} {} package name", p.src, if self.apt() || self.apk() { "n" } else { "" }, e.backend));
             }
@@ -1622,7 +1624,8 @@ fi"#;
 
     /// Packages in this environment's repos whose name or description matches q, best first:
     /// (name, version, description). Reads the cached package lists; no network. With `want`,
-    /// only names that match and whose version it takes.
+    /// only names that match, at the newest version it takes: of all the repos have where a pin
+    /// can ask for it (`pins`), else of the one that would be installed.
     pub fn search_pkgs(&self, q: &str, want: Option<&str>) -> Res<Vec<(String, String, String)>> {
         let cur = self.current().ok_or(format!("not built yet (for search only: grabbit env {} bootstrap)", self.name))?;
         let d = self.gen_dir(cur);
@@ -1630,7 +1633,7 @@ fi"#;
         self.share_dirs(&mut c);
         let mut hits: Vec<(String, String, String)> = match self.env.backend.as_str() {
             // "name - description"; versions below, for the few that are shown
-            "apt" => output(c.args(["apt-cache", "search", "--", q]))
+            "apt" => output(c.args(["apt-cache", "search", "--", &regex_escape(q)]))
                 .lines()
                 .filter_map(|l| l.split_once(" - ").map(|(n, d)| (n.to_string(), String::new(), d.to_string())))
                 .collect(),
@@ -1663,7 +1666,7 @@ fi"#;
                 .collect(),
             // "repo/name version [installed]" then an indented description line
             _ => {
-                let out = output(c.args(["pacman", "-Ss", "--", q]));
+                let out = output(c.args(["pacman", "-Ss", "--", &regex_escape(q)]));
                 let mut v = Vec::new();
                 let mut lines = out.lines().peekable();
                 while let Some(l) = lines.next() {
@@ -1679,23 +1682,33 @@ fi"#;
         // the first repo that has the package, the order they print
         let newest = matches!(self.env.backend.as_str(), "apk" | "dnf");
         hits.sort_by_key(|(n, v, d)| (crate::search::score(q, n, d), n.len(), n.clone(), newest.then(|| std::cmp::Reverse(crate::version_key(v)))));
-        hits.dedup_by(|a, b| a.0 == b.0);
+        if want.is_none() || !self.pins() {
+            hits.dedup_by(|a, b| a.0 == b.0);
+        }
         match want {
             // cut below, once the versions are known
             Some(_) => hits.retain(|h| crate::search::score(q, &h.0, "") < 3),
             None => hits.truncate(crate::search::PER_SOURCE),
         }
         if self.apt() && !hits.is_empty() {
-            let mut pol = String::new();
+            // the candidate, or with a version wanted all that the repos have, newest first
+            // (policy's table also has ones that are only installed)
+            let ask = if want.is_some() { "madison" } else { "policy" };
+            let mut out = String::new();
             // bwrap takes at most 9000 arguments
             for some in hits.chunks(4000) {
                 let mut c = self.runner(false, &d);
                 self.share_dirs(&mut c);
-                pol += &output(c.args(["apt-cache", "policy", "--"]).args(some.iter().map(|h| &h.0)));
+                out += &output(c.args(["apt-cache", ask, "--"]).args(some.iter().map(|h| &h.0)));
             }
             let mut cand: BTreeMap<&str, &str> = BTreeMap::new();
             let mut cur_name = "";
-            for l in pol.lines() {
+            if let Some(w) = want {
+                for (n, v) in madison(&out).filter(|(_, v)| crate::search::repo_has(w, v)) {
+                    cand.entry(n).or_insert(v);
+                }
+            }
+            for l in out.lines().filter(|_| want.is_none()) {
                 if let Some(n) = l.strip_suffix(':').filter(|_| !l.starts_with(' ')) {
                     cur_name = n;
                 } else if let Some(v) = l.trim().strip_prefix("Candidate: ") {
@@ -1708,9 +1721,44 @@ fi"#;
         }
         if let Some(w) = want {
             hits.retain(|h| crate::search::repo_has(w, &h.1));
+            hits.dedup_by(|a, b| a.0 == b.0);
             hits.truncate(crate::search::PER_SOURCE);
         }
         Ok(hits)
+    }
+
+    /// Whether an entry can name its version (`nmap=7.95-1`): pacman, xbps and dnf entries can't.
+    pub fn pins(&self) -> bool {
+        self.apt() || self.apk()
+    }
+
+    /// Every version of exactly NAME in this environment's repos (apt and apk), newest first.
+    fn repo_versions(&self, name: &str) -> Res<Vec<String>> {
+        let cur = self.current().ok_or(format!("not built yet (for search only: grabbit env {} bootstrap)", self.name))?;
+        let mut c = self.runner(false, &self.gen_dir(cur));
+        self.share_dirs(&mut c);
+        if self.apt() {
+            let out = output(c.args(["apt-cache", "madison", "--", name]));
+            return Ok(madison(&out).filter(|(n, _)| *n == name).map(|(_, v)| v.to_string()).collect());
+        }
+        let out = output(c.args(["apk", "search", "--no-network", "-x", "-v", "--", name]));
+        let mut all: Vec<String> = out.lines().filter_map(|l| apk_split(l.split(" - ").next()?)).filter(|(n, _)| *n == name).map(|(_, v)| v.to_string()).collect();
+        all.sort_by_key(|v| std::cmp::Reverse(crate::version_key(v)));
+        Ok(all)
+    }
+
+    /// `NAME=VERSION`: the version `want` is (`exact`), or the newest it takes, if the repos have it.
+    pub fn pin(&self, name: &str, want: &str, exact: bool) -> Res<String> {
+        if !self.pins() {
+            let whole = if self.is_pacman() { "; an archive.archlinux.org date in sources: holds the whole environment" } else { "" };
+            return Err(format!("{}: {} entries can't name a version, leave off @{want}{whole}", self.name, self.env.backend));
+        }
+        let all = self.repo_versions(name)?;
+        match (all.iter().find(|v| if exact { *v == want } else { crate::search::repo_has(want, v) }), all.first()) {
+            (Some(v), _) => Ok(format!("{name}={v}")),
+            (None, Some(v)) => Err(format!("{} has no {name} {want}, its repos have {v}", self.name)),
+            (None, None) => Err(format!("{} has no package {name}", self.name)),
+        }
     }
 
     pub fn is_pacman(&self) -> bool {
@@ -2500,11 +2548,27 @@ fn linked_cmds(root: &Path, files: &str) -> BTreeSet<String> {
     out
 }
 
+/// `apt-cache madison`'s (package, version) lines, each package's newest first:
+/// ` nmap | 7.95-1 | http://host suite/main amd64 Packages`.
+fn madison(out: &str) -> impl Iterator<Item = (&str, &str)> {
+    out.lines().filter_map(|l| {
+        let mut f = l.split('|').map(str::trim);
+        let (n, v, from) = (f.next()?, f.next()?, f.next()?);
+        from.ends_with("Packages").then_some((n, v))
+    })
+}
+
+/// An entry without its version: `nmap=7.95-1`, `jq~1.8` -> the name. No distro's package names
+/// have these characters.
+pub fn unpinned(spec: &str) -> &str {
+    spec.split(['=', '<', '>', '~']).next().unwrap_or(spec)
+}
+
 /// `/usr/bin/x`, `/sbin/x` ... -> `x`
 fn pkg_name<'s>(backend: &str, spec: &'s str) -> &'s str {
     match backend {
         "apt" => spec.split(['=', '/']).next().unwrap_or(spec),
-        "apk" => spec.split(['=', '<', '>', '~']).next().unwrap_or(spec),
+        "apk" => unpinned(spec),
         "xbps" | "dnf" => spec,
         _ => spec.rsplit('/').next().unwrap_or(spec),
     }
@@ -3032,13 +3096,28 @@ printf "%s\n" "$SOURCES" > /etc/apt/sources.list
 want=$( { cat /root/.kbinbox/base.list /root/.kbinbox/packages; [ -z "$LOCALES" ] || echo locales; } | sort -u)
 apt-get update
 apt-mark showmanual | xargs -r apt-mark auto >/dev/null
-apt-get -y -o Dpkg::Options::=--force-confold install $want util-linux
+# pinned entries (name=version): until the build is done apt prefers that version to a newer one
+# the sources also have (full-upgrade would move to it), also of the packages built from the same
+# source, which often depend on each other's exact version
+prefs=/etc/apt/preferences.d/99grabbit-pins down=
+while IFS='=' read -r n v || [ -n "$n" ]; do
+  [ -n "$v" ] || continue
+  down=--allow-downgrades
+  src=$(apt-cache show "$n=$v" 2>/dev/null | sed -n 's/^Source: *\([^ ]*\).*/\1/p' | head -n1)
+  src=src:${src:-${n%%:*}}
+  printf 'Package: %s\nPin: version %s\nPin-Priority: 1001\n\n' "$n" "$v"
+  # a rebuild's +b2 is its own: the others have none, or another
+  for w in "${v%+b[0-9]*}" "${v%+b[0-9]*}+b*"; do printf 'Package: %s\nPin: version %s\nPin-Priority: 1001\n\n' "$src" "$w"; done
+done < /root/.kbinbox/packages > /tmp/pins
+[ -z "$down" ] || cp /tmp/pins $prefs
+apt-get -y $down -o Dpkg::Options::=--force-confold install $want util-linux
 # EXTRAS ("trigger extra" lines): host-following packages, wherever their trigger got installed
 # (one these repositories don't carry is skipped, not fatal)
 ex=$(while read -r t x; do if [ -n "${x:-}" ] && [ "$(dpkg-query -W -f='${db:Status-Status}' "$t" 2>/dev/null)" = installed ]; then
   if apt-cache show "$x" >/dev/null 2>&1; then echo "$x"; else echo "extra $x: not in these sources, skipped" >&2; fi; fi; done <<< "$EXTRAS" | sort -u)
-[ -z "$ex" ] || apt-get -y -o Dpkg::Options::=--force-confold install $ex
-apt-get -y -o Dpkg::Options::=--force-confold full-upgrade
+[ -z "$ex" ] || apt-get -y $down -o Dpkg::Options::=--force-confold install $ex
+apt-get -y $down -o Dpkg::Options::=--force-confold full-upgrade
+rm -f $prefs
 apt-get -y autoremove --purge
 command -v setpriv >/dev/null || apt-get -y install setpriv
 command -v setpriv >/dev/null
@@ -3132,7 +3211,9 @@ aur_all() {
   local n f keep
   aur_setup
   for n; do aur_one "$n" top; done
-  pkill -KILL -u aurbuild || true   # nothing a PKGBUILD started outlives the build
+  # nothing a PKGBUILD started outlives the build (gpg leaves its agent and dirmngr). A killed
+  # process takes a moment to go, and userdel refuses while one is there
+  for _ in {1..100}; do pkill -KILL -u aurbuild || break; sleep 0.1; done
   userdel aurbuild
   # keep only what this build used: the cache is for rebuilds, not rollbacks
   for f in "$AC"/*; do
@@ -3500,6 +3581,10 @@ mod tests {
             Ctx::new("x", &env, vec![&p], Path::new("/nonexistent"), PathBuf::from("/x")).unwrap().validate_pkgs().is_ok()
         };
         assert!(check("dnf", "fedora", "perl-Text-CSV") && check("xbps", "v", "SDL2") && check("dnf", "fedora", "gcc-c++"));
+        // versions may have an epoch and capitals, names in apt and apk may not
+        assert!(check("apt", "d", "a=2:1.0+git20210101.A~rc1-1") && check("apk", "a", "jq=1.8.2-r0"));
+        assert!(!check("apt", "d", "A=1.0") && !check("apt", "d", "a=1;x") && !check("apt", "d", "a=$(x)") && !check("pacman", "a", "a=1.0"));
+        assert_eq!((unpinned("nmap=1:7.95-1"), unpinned("jq~1.8"), unpinned("aur/x")), ("nmap", "jq", "aur/x"));
         assert!(!check("apt", "d", "Perl") && !check("dnf", "fedora", "-x") && !check("xbps", "v", "a;b") && !check("dnf", "fedora", "a/b"));
     }
 

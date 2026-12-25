@@ -82,6 +82,8 @@ enum Act {
 
 struct State<'l> {
     query: String,
+    /// where in it you type: a byte offset (every character it takes is ASCII)
+    cur: usize,
     /// the query the hits on screen answer
     shown_q: String,
     hits: Vec<Hit>,
@@ -144,32 +146,46 @@ impl State<'_> {
             KeyCode::PageDown => self.step(10),
             KeyCode::Char('u') if ctrl => {
                 self.query.clear();
+                self.cur = 0;
                 self.edit();
             }
             KeyCode::Char('w') if ctrl => {
-                let keep = self.query.trim_end_matches(|c: char| !"._+-@".contains(c)).trim_end_matches(|c: char| "._+-@".contains(c)).len();
-                self.query.truncate(keep);
+                let keep = self.query[..self.cur].trim_end_matches(|c: char| !"._+-@".contains(c)).trim_end_matches(|c: char| "._+-@".contains(c)).len();
+                self.query.replace_range(keep..self.cur, "");
+                self.cur = keep;
                 self.edit();
             }
-            KeyCode::Backspace => {
-                self.query.pop();
+            KeyCode::Left => self.cur = self.cur.saturating_sub(1),
+            KeyCode::Right => self.cur = (self.cur + 1).min(self.query.len()),
+            KeyCode::Home => self.cur = 0,
+            KeyCode::End => self.cur = self.query.len(),
+            KeyCode::Char('a') if ctrl => self.cur = 0,
+            KeyCode::Char('e') if ctrl => self.cur = self.query.len(),
+            KeyCode::Backspace if self.cur > 0 => {
+                self.cur -= 1;
+                self.query.remove(self.cur);
+                self.edit();
+            }
+            KeyCode::Delete if self.cur < self.query.len() => {
+                self.query.remove(self.cur);
                 self.edit();
             }
             // ^s: the next source filter, as a SOURCE: prefix
             KeyCode::Char('s') if ctrl => {
-                let (cur, rest) = match self.query.split_once(':') {
-                    Some((o, r)) => (Some(o.to_string()), r.to_string()),
-                    None => (None, self.query.clone()),
-                };
-                let at = cur.as_ref().and_then(|c| self.sources.iter().position(|s| s == c));
+                let (cur, rest) = search::split_source(&self.query);
+                // the cursor stays where it is in the name
+                let right = rest.len().min(self.query.len() - self.cur);
+                let at = cur.and_then(|c| self.sources.iter().position(|s| s == c));
                 self.query = match at.map_or(0, |i| i + 1) {
                     i if i < self.sources.len() => format!("{}:{rest}", self.sources[i]),
-                    _ => rest,
+                    _ => rest.to_string(),
                 };
+                self.cur = self.query.len() - right;
                 self.edit();
             }
-            KeyCode::Char(c) if !ctrl && self.query.len() < 64 && (c.is_ascii_alphanumeric() || "._+-:@".contains(c)) => {
-                self.query.push(c);
+            KeyCode::Char(c) if !ctrl && self.query.len() < 128 && (c.is_ascii_alphanumeric() || "._+-:@~".contains(c)) => {
+                self.query.insert(self.cur, c);
+                self.cur += 1;
                 self.edit();
             }
             _ => {}
@@ -182,7 +198,7 @@ impl State<'_> {
 
         let prompt = Line::from(vec![Span::styled(" grabbit ", fg(MAUVE).add_modifier(Modifier::BOLD)), Span::styled("❯ ", fg(OVERLAY1)), Span::styled(self.query.clone(), fg(TEXT).add_modifier(Modifier::BOLD))]);
         f.render_widget(Paragraph::new(prompt), top);
-        f.set_cursor_position(Position::new(top.x + 11 + self.query.chars().count() as u16, top.y));
+        f.set_cursor_position(Position::new(top.x + 11 + self.cur as u16, top.y));
         let state = match self.busy() && !self.query.is_empty() {
             true => Span::styled(format!("{} searching ", SPIN[(self.started.elapsed().as_millis() / 80) as usize % SPIN.len()]), fg(PEACH)),
             false if self.query.is_empty() => Span::raw(""),
@@ -194,8 +210,8 @@ impl State<'_> {
         let row = self.table.selected().and_then(|i| self.hits.get(i));
         let pypi = row.is_some_and(|h| h.source == "pypi");
         let add = match row {
-            Some(Hit { at: Some(v), .. }) => format!("add, held at {v}  "),
-            Some(_) if search::parse_query(&self.query, &self.sources).is_ok_and(|(_, _, want)| want.is_some()) => "add (not held: follows its repo)  ".into(),
+            Some(h @ Hit { at: Some(v), .. }) => format!("add, {} at {v}  ", if h.is_env() { "pinned" } else { "held" }),
+            Some(_) if search::parse_query(&self.query, &self.sources).is_ok_and(|(_, _, want)| want.is_some()) => "add (can't be pinned: follows its repo)  ".into(),
             _ => "add  ".into(),
         };
         let keys = Line::from(vec![
@@ -302,7 +318,7 @@ type Found = (u64, String, Vec<Hit>, Vec<String>);
 
 fn ui_loop(term: &mut DefaultTerminal, listed: &BTreeSet<String>, sources: Vec<String>, spawn: impl Fn(String, u64, mpsc::Sender<Found>)) -> Res<Option<String>> {
     let (tx, rx) = mpsc::channel::<Found>();
-    let mut st = State { query: String::new(), shown_q: String::new(), hits: vec![], warn: vec![], table: TableState::default(), seq: 0, shown: 0, edited: None, note: String::new(), listed, started: Instant::now(), sources };
+    let mut st = State { query: String::new(), cur: 0, shown_q: String::new(), hits: vec![], warn: vec![], table: TableState::default(), seq: 0, shown: 0, edited: None, note: String::new(), listed, started: Instant::now(), sources };
     loop {
         term.draw(|f| st.draw(f)).map_err(|e| e.to_string())?;
         if st.edited.is_some_and(|t| t.elapsed() >= DEBOUNCE) {
@@ -343,6 +359,7 @@ mod tests {
         table.select(Some(0));
         let mut state = State {
             query: "new".into(),
+            cur: 3,
             shown_q: "old".into(),
             hits: vec![Hit { source: "pypi".into(), name: "old".into(), version: "1".into(), desc: String::new(), pop: None, at: None }],
             warn: vec![],
@@ -371,5 +388,28 @@ mod tests {
         (state.hits[0].version, state.hits[0].at) = ("1.1.4".into(), Some("1.1".into()));
         assert!(matches!(state.key(enter), Act::Add(spec) if spec == "pypi:new@1.1"));
         assert!(matches!(state.key(lib), Act::Add(spec) if spec == "lib:new@1.1.4"));
+        // an environment's row: the exact version, as an entry names it
+        (state.hits[0].source, state.hits[0].at) = ("kali".into(), Some("1:1.1.4-1".into()));
+        assert!(matches!(state.key(enter), Act::Add(spec) if spec == "kali:new=1:1.1.4-1"));
+        // the cursor: typing and deleting happen where it is, and moving it doesn't search
+        let mut press = |k: KeyCode, m: KeyModifiers| {
+            state.edited = None;
+            state.key(KeyEvent::new(k, m));
+            (state.query.clone(), state.cur, state.edited.is_some())
+        };
+        let (none, ctrl) = (KeyModifiers::NONE, KeyModifiers::CONTROL);
+        assert_eq!(press(KeyCode::Left, none), ("new".into(), 2, false));
+        assert_eq!(press(KeyCode::Char('x'), none), ("nexw".into(), 3, true));
+        assert_eq!(press(KeyCode::Backspace, none), ("new".into(), 2, true));
+        assert_eq!(press(KeyCode::Delete, none), ("ne".into(), 2, true));
+        assert_eq!(press(KeyCode::Delete, none), ("ne".into(), 2, false));
+        assert_eq!(press(KeyCode::Right, none), ("ne".into(), 2, false));
+        assert_eq!(press(KeyCode::Home, none), ("ne".into(), 0, false));
+        assert_eq!(press(KeyCode::Backspace, none), ("ne".into(), 0, false));
+        assert_eq!(press(KeyCode::Left, none), ("ne".into(), 0, false));
+        press(KeyCode::Char('a'), none);
+        press(KeyCode::Char('-'), none);
+        assert_eq!(press(KeyCode::Char('w'), ctrl), ("ane".into(), 1, true));
+        assert_eq!(press(KeyCode::Char('e'), ctrl).1, 3);
     }
 }
