@@ -30,7 +30,7 @@ grabbit help [COMMAND]
 | `list` (`ls`) | List generations |
 | `run -- COMMAND [ARG]...` | Run a command inside the current generation and return its exit status |
 | `diff [A] [B]` | Config and package changes between two generations |
-| `gc [KEEP]` | Delete old generations, their logs and unused downloads |
+| `gc [KEEP]` | Delete old generations, their logs and unused downloads. One a program still runs from stays |
 | `plan PACKAGE...` | Show what installing packages would pull in |
 | `search CMD` | Find which package provides a command |
 

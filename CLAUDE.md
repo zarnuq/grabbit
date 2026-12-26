@@ -53,6 +53,12 @@ install -m755 target/release/grabbit ~/.local/bin/grabbit   # clippy and test do
   `gen.*` (older stores: `cyber.*`, which `migrate_meta_names` renames). Write generation metadata by rename (`put`), never in place.
 - **Failed builds leave nothing.** A failed build must leave `current` and `bin` unchanged.
   `SwitchGuard` removes `N.tmp` and `bin.new`.
+- **No deletion under a running program.** gc deletes through `drop_generation`: look
+  (`gens_in_use`), rename to `N.tmp` so nothing new enters, look again, then delete or rename
+  back. In use = a process whose `/proc/PID/root` is the generation (device and inode), an
+  `unshare`/`bwrap` with its path as an argument, or a `grabbit-raw` naming it (`raw_generation`):
+  change those with the runner's calls. Not covered: `make_gen0` replacing generation 0, and
+  `prune` removing a dropped section's environment.
 - **Unquoted shell input.** Package names reach `apt-get install`, `pacman -S` and apk's world file unquoted.
   `validate()` restricts them per backend; keep it that way.
 - **Raw-mode helper** (`raw/`, setuid root):

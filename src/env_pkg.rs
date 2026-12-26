@@ -17,7 +17,7 @@ use std::ffi::{CString, OsString, c_int, c_long, c_uint};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, Write};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -752,6 +752,68 @@ fi"#;
 
     fn current(&self) -> Option<u64> {
         fs::read_link(self.home.join("current")).ok()?.file_name()?.to_str()?.parse().ok()
+    }
+
+    /// Each generation by its root's device and inode, which a rename doesn't change. (A path in
+    /// mountinfo is relative to its filesystem or subvolume.)
+    fn gen_roots(&self) -> BTreeMap<(u64, u64), u64> {
+        self.gens().into_iter().filter_map(|g| Some((dir_id(&self.gen_dir(g))?, g))).collect()
+    }
+
+    /// The generations programs still run from, with those programs' names. Deleting one takes the
+    /// whole filesystem away from under them, /home and /tmp included.
+    fn gens_in_use(&self, roots: &BTreeMap<(u64, u64), u64>) -> BTreeMap<u64, BTreeSet<String>> {
+        let mut used: BTreeMap<u64, BTreeSet<String>> = BTreeMap::new();
+        for p in crate::read_dir(Path::new("/proc")) {
+            if !p.file_name().is_some_and(|n| n.as_bytes().iter().all(u8::is_ascii_digit)) {
+                continue;
+            }
+            let comm = fs::read_to_string(p.join("comm")).unwrap_or_default();
+            let comm = comm.trim();
+            let mut found: Vec<u64> = dir_id(&p.join("root")).and_then(|i| roots.get(&i).copied()).into_iter().collect();
+            if found.is_empty() {
+                let cmdline = fs::read(p.join("cmdline")).unwrap_or_default();
+                // A raw-mode command has capabilities, which hides its root; the helper waiting
+                // for it names the generation in its arguments, which anyone can read.
+                let raw = raw_generation(&cmdline, &self.name);
+                // The sandbox being set up: its root isn't the generation yet.
+                let starting = ["unshare", "bwrap"].contains(&comm);
+                found.extend(roots.values().filter(|g| {
+                    // `current` may have moved since the helper read it: any of them
+                    raw.is_some_and(|r| r == b"current" || r == g.to_string().as_bytes())
+                        || starting && cmdline.split(|b| *b == 0).any(|a| a == self.gen_dir(**g).as_os_str().as_bytes())
+                }));
+            }
+            for g in found {
+                let names = used.entry(g).or_default();
+                if !["", "bwrap", "bash", "unshare"].contains(&comm) {
+                    names.insert(comm.to_string()); // not the runner's own processes
+                }
+            }
+        }
+        used
+    }
+
+    /// Delete generation `g` unless a program runs from it. It is renamed before the last look, so
+    /// a command that read `current` before a switch can't enter it any more: it fails to start.
+    fn drop_generation(&self, g: u64) -> Res<()> {
+        let (dir, tmp) = (self.gen_dir(g), self.gens.join(format!("{g}.tmp")));
+        let roots = self.gen_roots();
+        let mut names = self.gens_in_use(&roots).remove(&g);
+        if names.is_none() {
+            fs::rename(&dir, &tmp).map_err(es)?;
+            names = self.gens_in_use(&roots).remove(&g);
+            if names.is_some() {
+                fs::rename(&tmp, &dir).map_err(es)?;
+            }
+        }
+        if let Some(names) = names {
+            let by = if names.is_empty() { String::new() } else { format!(" by {}", names.into_iter().collect::<Vec<_>>().join(", ")) };
+            log!("{}: keeping generation {g}, still in use{by}", self.name);
+            return Ok(());
+        }
+        log!("{}: deleting generation {g}", self.name);
+        self.ns_rm(&tmp)
     }
 
     fn prev_of(&self, c: u64) -> Option<u64> {
@@ -1509,14 +1571,14 @@ fi"#;
         self.gc_locked(keep)
     }
 
-    /// Delete all but the newest `keep` generations (0 and current stay), their logs, image
+    /// Delete all but the newest `keep` generations (0, current and any a program still runs
+    /// from stay; a later gc gets those), their logs, image
     /// layers other than generation 0's, and cached packages no remaining generation uses.
     fn gc_locked(&self, keep: u32) -> Res<()> {
         let cur = self.current();
         let gens: Vec<u64> = self.gens().into_iter().filter(|g| *g > 0).collect();
         for g in pruned_generations(&gens, keep, cur) {
-            log!("{}: deleting generation {g}", self.name);
-            self.ns_rm(&self.gen_dir(g))?;
+            self.drop_generation(g)?;
         }
         status(&mut self.ns_sh(r#"rm -rf "$1"/*.tmp"#, &[&self.gens])?)?;
         // Logs of deleted generations go too; a failed build's log (newer than any generation) stays.
@@ -2196,7 +2258,8 @@ fi"#;
         if self.env.auto_gc && matches!(action, SyncAction::Init | SyncAction::Build) {
             let gens: Vec<_> = self.gens().into_iter().filter(|&g| g > 0).collect();
             // The new active generation occupies one retention slot and is always protected.
-            let doomed = pruned_generations(&gens, self.env.keep.saturating_sub(1), None).map(|g| g.to_string()).collect::<Vec<_>>();
+            let in_use = self.gens_in_use(&self.gen_roots());
+            let doomed = pruned_generations(&gens, self.env.keep.saturating_sub(1), None).filter(|g| !in_use.contains_key(g)).map(|g| g.to_string()).collect::<Vec<_>>();
             if !doomed.is_empty() {
                 lines.push(format!("remove old generations after successful build: {}", doomed.join(", ")));
             }
@@ -2237,6 +2300,25 @@ enum SyncAction {
 fn pruned_generations(gens: &[u64], keep: u32, current: Option<u64>) -> impl Iterator<Item = u64> + '_ {
     let doomed = gens.len().saturating_sub(keep as usize);
     gens[..doomed].iter().copied().filter(move |g| Some(*g) != current)
+}
+
+fn dir_id(p: &Path) -> Option<(u64, u64)> {
+    fs::metadata(p).ok().map(|m| (m.dev(), m.ino()))
+}
+
+/// The generation of environment `name` a raw-mode helper runs (a number or `current`), from its
+/// /proc cmdline: `[doas] grabbit-raw --box NAME [--env N=V]... GEN CWD -- CMD...`.
+fn raw_generation<'a>(cmdline: &'a [u8], name: &str) -> Option<&'a [u8]> {
+    let mut args = cmdline.split(|b| *b == 0);
+    args.by_ref().take(2).find(|a| a.rsplit(|b| *b == b'/').next() == Some(b"grabbit-raw"))?;
+    let mut ours = false;
+    loop {
+        match args.next()? {
+            b"--box" => ours = args.next()? == name.as_bytes(),
+            b"--env" | b"--terminfo" => _ = args.next()?,
+            g => return ours.then_some(g),
+        }
+    }
 }
 
 /// Removes a failed build's N.tmp and bin.new, also on an early return.
@@ -3689,6 +3771,19 @@ mod tests {
 
     fn kali_ctx<'a>(env: &'a Env, pkgs: Vec<&'a Pkg>) -> Ctx<'a> {
         Ctx::new("kali", env, pkgs, Path::new("/nonexistent/grabbit"), PathBuf::from("/nonexistent/grabbit-run")).unwrap()
+    }
+
+    #[test]
+    fn raw_helper_names_its_generation() {
+        let g = |args: &[&str], name| raw_generation((args.join("\0") + "\0").as_bytes(), name).map(|g| String::from_utf8_lossy(g).into_owned());
+        let h = "/usr/local/libexec/grabbit-raw";
+        assert_eq!(g(&[h, "--box", "kali", "31", "/tmp", "--", "nmap"], "kali").as_deref(), Some("31"));
+        assert_eq!(g(&["doas", h, "--box", "kali", "--env", "TERM=9", "--terminfo", "/usr/x", "7", "/", "--", "nmap"], "kali").as_deref(), Some("7"));
+        assert_eq!(g(&["grabbit-raw", "--box", "kali", "current", "/", "--", "nmap"], "kali").as_deref(), Some("current"));
+        assert_eq!(g(&[h, "--box", "arch", "31", "/tmp", "--", "nmap"], "kali"), None);
+        assert_eq!(g(&["vim", "x", h, "--box", "kali", "31"], "kali"), None);
+        assert_eq!(g(&[h], "kali"), None);
+        assert_eq!(g(&[], "kali"), None);
     }
 
     /// The whole rendered config, minus the host-derived blocks, so any change to the format shows

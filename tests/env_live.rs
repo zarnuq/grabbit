@@ -145,3 +145,54 @@ fn background_processes() {
     leaks.retain(|p| p.exists());
     assert!(leaks.is_empty(), "outlived the killed runner: {leaks:?}");
 }
+
+/// A build's gc and an explicit one leave a generation alone while a program runs from it, and
+/// delete it once the program has ended.
+#[test]
+#[ignore = "builds a real Alpine environment: network, bwrap and subordinate ids"]
+fn gc_keeps_a_generation_in_use() {
+    let f = live();
+    let generation = |n: u32| f.path(&format!("data/grabbit/alpine/gens/{n}"));
+    let build = |pkgs: &[&str]| {
+        let listed: String = pkgs.iter().map(|p| format!("    {p}:\n")).collect();
+        f.manifest(&format!("alpine:\n  keep: 1\n  packages:\n{listed}"));
+        let preview = ok(&f, &["sync", "--dry-run"]);
+        let out = f.run(&["sync"]);
+        assert!(out.status.success(), "{:?}", text(&out));
+        (preview, text(&out).1)
+    };
+    build(&["jq"]);
+    let (up, go, wrote) = (f.path("up"), f.path("go"), f.path("wrote"));
+    let script = format!("touch {}; i=0; while [ ! -e {} ] && [ $i -lt 600 ]; do sleep 0.1; i=$((i+1)); done; touch {}", up.display(), go.display(), wrote.display());
+    let mut app = f.command(&["env", "alpine", "run", "--", "sh", "-c", &script]).spawn().unwrap();
+    assert!(appears(&up), "the program never started");
+
+    let (preview, log) = build(&["jq", "tree"]);
+    assert!(!preview.contains("remove old generations"), "{preview}");
+    assert!(log.contains("keeping generation 1, still in use"), "{log}");
+    ok(&f, &["env", "alpine", "gc"]);
+    assert!(generation(1).is_dir(), "deleted under a running program");
+
+    // the program still sees its files; an unused generation goes as before
+    build(&["jq", "tree", "less"]);
+    assert!(generation(1).is_dir() && !generation(2).exists());
+    fs::write(&go, "").unwrap();
+    assert!(app.wait().unwrap().success() && wrote.exists(), "the program lost its filesystem");
+    ok(&f, &["env", "alpine", "gc"]);
+    assert!(!generation(1).exists() && generation(3).is_dir(), "not deleted after the program ended");
+
+    // A sandbox still being set up, and the raw-mode helper (stand-ins: only the names and
+    // arguments count, the real helper serves the real store alone).
+    let old = generation(3).display().to_string();
+    for (n, (name, args)) in [("bwrap", vec!["--ro-bind", &old, "/"]), ("grabbit-raw", vec!["--box", "alpine", "current", "/"])].into_iter().enumerate() {
+        let (old, new) = (3 + n as u32, 4 + n as u32);
+        f.executable(&format!("stand-in/{name}"), "#!/bin/sh\nread x\n");
+        let mut held = Command::new(f.path(&format!("stand-in/{name}"))).args(&args).stdin(std::process::Stdio::piped()).spawn().unwrap();
+        build(if n == 0 { &["jq"] } else { &["jq", "tree"] });
+        assert!(generation(old).is_dir() && generation(new).is_dir(), "{name}: deleted generation {old}");
+        drop(held.stdin.take());
+        held.wait().unwrap();
+        ok(&f, &["env", "alpine", "gc"]);
+        assert!(!generation(old).exists() && generation(new).is_dir(), "{name}: generation {old} left");
+    }
+}

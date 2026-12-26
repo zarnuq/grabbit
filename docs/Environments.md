@@ -41,7 +41,7 @@ void:          # bootstrapped on the next sync
 | `recommends` | Also install apt Recommends, or dnf weak dependencies. Off by default |
 | `exclude` | Path globs to leave out |
 | `keep` | How many generations gc keeps, the current one included. Default 2. Changing it never rebuilds; it applies after the next build, or with `grabbit env NAME gc` |
-| `auto_gc` | Run gc after each build. On by default |
+| `auto_gc` | Run gc after each build. On by default. A generation a program still runs from is kept until a later gc |
 | `testcmd` | Commands that must pass before a new generation goes live |
 | `raw` | Commands that run with network capabilities, see Raw mode |
 | `binds` | Host paths to mount inside |
